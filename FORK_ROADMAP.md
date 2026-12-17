@@ -29,11 +29,12 @@ upstream repository.
 ## Phase 0 — make the fork honest and buildable
 
 Progress (2026-12-17): added `PROVENANCE.md` (directory → upstream → license →
-evidence) and `BUILDING.md` (actual build state and blockers). Still open: removing
-machine-specific paths from `docs/DEVELOPMENT.md`, CI, and a published artifact.
+evidence) and `BUILDING.md` (actual build state and blockers); removed
+machine-specific paths from `docs/DEVELOPMENT.md`. Still open: CI, a published
+artifact, and a verified build of at least one component.
 
 - [x] Add `PROVENANCE.md`: directory → upstream project → license → copyright notices.
-- [ ] Replace machine-specific paths in `docs/DEVELOPMENT.md` with repo-relative steps.
+- [x] Replace machine-specific paths in `docs/DEVELOPMENT.md` with repo-relative steps.
 - [ ] Add `BUILDING.md`: exact host OS, tool versions, commands, expected artifacts.
 - [ ] Add a minimal CI job (lint/compile of one self-contained component).
 - [ ] Decide artifact strategy: publish `disk.img` / ISO to Releases or document

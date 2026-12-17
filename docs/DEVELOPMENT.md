@@ -3,7 +3,11 @@
 В этом документе описывается внутреннее устройство оконной подсистемы, ядра, инструментария сборки и отладки darwinOS.
 
 > [!NOTE]
-> Все проприетарные графические и пользовательские компоненты (SkyLight WindowServer, Metal 2D rasterizer, Cocoa/AppKit runtime) созданы с нуля методом «чистой комнаты» (Clean-Room Reverse Engineering) исключительно в целях интероперабельности и образовательных исследований согласно 17 U.S.C. § 1201(f) и APSL 2.0. Подробнее см. в [LEGAL.md](../LEGAL.md).
+> Исторический тезис upstream о том, что все пользовательские компоненты созданы
+> «с нуля методом чистой комнаты», требует уточнения: в `Frameworks/` есть явные
+> следы Cocotron/GNUstep, а WindowServer собирается с GNUStep Objective-C runtime.
+> Подробности и таблица происхождения — в [PROVENANCE.md](../PROVENANCE.md).
+> Правовая информация upstream — в [LEGAL.md](../LEGAL.md).
 
 ---
 
@@ -25,32 +29,36 @@
 
 ---
 
-## 2. Сборка ядра и подсистем
+## 2. Сборка ядра и подсистем (не воспроизведена)
 
-### Необходимые инструменты:
-- Кросс-компилятор Clang (`x86_64-apple-darwin19`) и линкер `ld64`.
-- ravynOS SDK (`Developer/SDKs/ravynOS.sdk`).
-- Python 3.8+ для скриптов пакетирования.
+### Необходимые инструменты (по Makefile и скриптам):
+- `bmake` (синтаксис Makefile — FreeBSD/ravynOS), `cmake`, Python 3.8+, `zsh`.
+- Кросс-компилятор Clang (`x86_64-apple-darwin*`) и линкер `ld64`.
+- SDK `Developer/ravynOS.sdk` и toolchain `Developer/Default.xctoolchain`.
+- Для ISO: root, ZFS (`zpool`, `zfs`), `mdconfig`, `makefs`, `mkuzip`.
 
-### Порядок сборки:
-1. **Сборка Metal.framework:**
-   ```bash
-   bash /mnt/c/Users/antonov/AppData/Local/Temp/opencode/rebuild_libmetal2.sh
-   ```
-2. **Сборка WindowServer:**
-   ```bash
-   python3 /mnt/c/Users/antonov/AppData/Local/Temp/opencode/build_windowserver2.py
-   bash /mnt/c/Users/antonov/AppData/Local/Temp/opencode/install_ws2_static.sh
-   ```
-3. **Сборка системных приложений (Chords, Installer):**
-   ```bash
-   python3 /mnt/c/Users/antonov/AppData/Local/Temp/opencode/build_thirdparty.py
-   ```
-4. **Пакетирование и развёртывание в образ диска (disk.img):**
-   ```bash
-   python3 /mnt/c/Users/antonov/AppData/Local/Temp/opencode/package_macos_system.py
-   bash /mnt/c/Users/antonov/AppData/Local/Temp/opencode/deploy_metal.sh
-   ```
+### Исторический порядок сборки
+
+Upstream-доки описывали четыре этапа, но ссылались на локальные скрипты автора,
+которых **нет в репозитории**:
+
+1. `rebuild_libmetal2.sh` — сборка `Metal.framework`.
+2. `build_windowserver2.py` + `install_ws2_static.sh` — сборка WindowServer.
+3. `build_thirdparty.py` — системные приложения (Chords, Installer).
+4. `package_macos_system.py` + `deploy_metal.sh` — пакетирование в `disk.img`.
+
+Абсолютные пути из временной папки автора на Windows удалены: они не
+воспроизводимы. Актуальное состояние и проверенные шаги — в
+[BUILDING.md](../BUILDING.md).
+
+### Что можно проверить сейчас
+
+```bash
+cd <repo-root>
+bmake -n world      # покажет, чего не хватает в toolchain/SDK
+```
+
+Полная сборка и получение `disk.img` остаются открытой задачей Phase 0.
 
 ---
 
@@ -62,13 +70,13 @@
   ```
   [USERLAND] comp_detail: setup=0.2ms commit=7.5ms cur=0.1ms total=7.8ms
   ```
-- **Снятие скриншотов через QEMU Monitor (порт 4444):**
-  ```powershell
-  $tcp = New-Object System.Net.Sockets.TcpClient('127.0.0.1', 4444)
-  $writer = New-Object System.IO.StreamWriter($tcp.GetStream()) { AutoFlush = $true }
-  $writer.WriteLine('screendump screenshot.ppm')
-  $tcp.Close()
+- **Снятие скриншотов через QEMU Monitor:**
+  ```bash
+  # QEMU: -monitor unix:/tmp/qemu-monitor.sock,server,nowait
+  echo 'screendump screenshot.ppm' | nc -U /tmp/qemu-monitor.sock
   ```
+  Для TCP-монитора (порт 4444 из upstream-дока) вместо `nc -U` используйте
+  `nc 127.0.0.1 4444`.
 
 ---
 
