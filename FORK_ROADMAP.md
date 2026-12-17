@@ -1,0 +1,61 @@
+# Fork Roadmap — darwinOS
+
+Fork: `nullableee/DarwinOS` ← `iclou4/DarwinOS`
+Pinned upstream commit: `efd16bde7a5fac45e9e1902e71a96c280edc1b19` (2026-10-31)
+
+## Current state
+
+This is a research/hobby OS tree (~1 GB, 188k files). The upstream tree contains a
+large amount of imported XNU/BSD/LLVM/SDK sources plus a custom WindowServer /
+AppKit-like layer. There is no prebuilt disk image, no Releases and no CI in the
+upstream repository.
+
+## Blockers before any real development
+
+1. **No runnable artifact.** `README.md` shows a QEMU command with `disk.img`,
+   but neither the image nor build artifacts are published. The first goal is
+   to obtain an image from upstream or produce a reproducible one.
+2. **Build is not reproducible.** `docs/DEVELOPMENT.md` references scripts under
+   `/mnt/c/Users/antonov/AppData/Local/Temp/opencode/...`, which are not in the repo.
+   `ISO/build.sh` is a FreeBSD/ravynOS live-CD script needing root, `mdconfig`,
+   `zpool`, `makefs`, `mkuzip` and external `*.txz` packages.
+   The root `Makefile` requires `bmake`, a ravynOS SDK/toolchain, `ld64`, etc.
+3. **Provenance/licensing is unresolved.** Root `Makefile` still says
+   `RAVYNOS BUILD SYSTEM`; `LEGAL.md` admits Cocoa runtime roots in GNUstep /
+   Cocotron / ravynOS under LGPL 2.1+ / MIT / BSD. Upstream issue #1 asks for a
+   component provenance table. Do not distribute builds until this is mapped.
+4. **No tests / CI.** Any change is currently unverifiable.
+
+## Phase 0 — make the fork honest and buildable
+
+- [ ] Add `PROVENANCE.md`: directory → upstream project → license → copyright notices.
+- [ ] Replace machine-specific paths in `docs/DEVELOPMENT.md` with repo-relative steps.
+- [ ] Add `BUILDING.md`: exact host OS, tool versions, commands, expected artifacts.
+- [ ] Add a minimal CI job (lint/compile of one self-contained component).
+- [ ] Decide artifact strategy: publish `disk.img` / ISO to Releases or document
+      how to obtain it from upstream.
+
+## Phase 1 — develop one subsystem, not the whole OS
+
+Pick `CoreServices/WindowServer` as the first target:
+
+- [ ] Build a host-side harness (SDL framebuffer) so the compositor can be
+      developed without booting the full OS.
+- [ ] Extract Mach IPC / RPC protocol into a separately testable module.
+- [ ] Add unit tests for corner rasterization / dirty-rect handling.
+- [ ] Only then integrate changes back into the full build.
+
+## Phase 2 — contribute back or diverge
+
+- Keep `upstream` pointing at `iclou4/DarwinOS`; rebase/morph carefully because
+  upstream is maintained by one person and is inactive since 2026-10-31.
+- If contributing upstream, first answer issue #1 with the provenance table.
+- If diverging, state clearly in README what this fork changes and why.
+
+## Local setup used for this fork
+
+```bash
+git remote -v
+# origin   https://github.com/nullableee/DarwinOS.git
+# upstream https://github.com/iclou4/DarwinOS.git
+```
