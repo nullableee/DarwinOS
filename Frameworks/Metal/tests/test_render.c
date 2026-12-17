@@ -437,7 +437,9 @@ main(int argc, char **argv)
 
 	memset(&s, 0, sizeof(s));
 
-	device = MTLCreateSystemDefaultDevice();
+	/* Host harness must use the plain C software backend API here:
+	 * MTLCreateSystemDefaultDevice() is Objective-C and returns id<MTLDevice>. */
+	device = mtl_device_create();
 	if (device == NULL) {
 		fprintf(stderr, "no device\n");
 		return 1;

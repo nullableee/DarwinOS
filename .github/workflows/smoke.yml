@@ -6,19 +6,22 @@ on:
   pull_request:
 
 jobs:
+  metal-host:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and run Metal host smoke test
+        run: ./Frameworks/Metal/tests/host_smoke.sh
+
   dmihelper:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-
       - name: Build DMIHelper (host C smoke test)
         run: |
           cc -std=gnu11 -Wall -Wextra -Werror -Wno-unused-parameter \
             -o /tmp/dmihelper CoreServices/DMIHelper.c
-
       - name: Run DMIHelper
         run: |
           /tmp/dmihelper 2>/dev/null > /tmp/dmihelper.out
           test -f /tmp/dmihelper.out
-          echo "--- output ---"
-          cat /tmp/dmihelper.out

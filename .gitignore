@@ -4,3 +4,4 @@ ravynOS.xcodeproj
 /build
 .DS_Store
 /.vscode
+/Frameworks/Metal/tests/build/
