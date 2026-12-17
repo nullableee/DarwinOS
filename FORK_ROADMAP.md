@@ -30,13 +30,16 @@ upstream repository.
 
 Progress (2026-12-17): added `PROVENANCE.md` (directory → upstream → license →
 evidence) and `BUILDING.md` (actual build state and blockers); removed
-machine-specific paths from `docs/DEVELOPMENT.md`. Still open: CI, a published
-artifact, and a verified build of at least one component.
+machine-specific paths from `docs/DEVELOPMENT.md`; fixed and enabled the existing
+Metal host harness (`Frameworks/Metal/tests/host_smoke.sh`) and added smoke CI.
+Verified locally: the harness renders `frame0.ppm` / `frame1.ppm` without a VM.
+Still open: confirm CI on a clean runner, publish an artifact, and start the
+WindowServer host harness.
 
 - [x] Add `PROVENANCE.md`: directory → upstream project → license → copyright notices.
 - [x] Replace machine-specific paths in `docs/DEVELOPMENT.md` with repo-relative steps.
 - [ ] Add `BUILDING.md`: exact host OS, tool versions, commands, expected artifacts.
-- [ ] Add a minimal CI job (lint/compile of one self-contained component).
+- [x] Add a minimal CI job (lint/compile of one self-contained component).
 - [ ] Decide artifact strategy: publish `disk.img` / ISO to Releases or document
       how to obtain it from upstream.
 
