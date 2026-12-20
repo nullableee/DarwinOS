@@ -36,9 +36,18 @@ Verified locally: the harness renders `frame0.ppm` / `frame1.ppm` without a VM.
 Still open: confirm CI on a clean runner, publish an artifact, and start the
 WindowServer host harness.
 
+Progress (2026-12-20): Metal fallback renders a macOS-style window
+(`Frameworks/Metal/tests/test_window.c` → `host_window.sh` → `build/window.ppm`):
+rounded corners, titlebar, traffic lights, shadow, alpha blending, self-check,
+and a new `metal-window` CI job. Fixed two renderer correctness bugs found while
+doing this: the hard-coded textured-quad "accelerator" that bypassed UVs and
+blending, and the "varying[0] is colour" fast path that bypassed the fragment
+shader for textured pipelines; also eliminated the double-blended diagonal seam
+between triangles of a strip. This is still an offscreen PPM, not WindowServer.
+
 - [x] Add `PROVENANCE.md`: directory → upstream project → license → copyright notices.
 - [x] Replace machine-specific paths in `docs/DEVELOPMENT.md` with repo-relative steps.
-- [ ] Add `BUILDING.md`: exact host OS, tool versions, commands, expected artifacts.
+- [x] Add `BUILDING.md`: exact host OS, tool versions, commands, expected artifacts.
 - [x] Add a minimal CI job (lint/compile of one self-contained component).
 - [ ] Decide artifact strategy: publish `disk.img` / ISO to Releases or document
       how to obtain it from upstream.

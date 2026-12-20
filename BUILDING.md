@@ -31,7 +31,7 @@
 | `Makefile.ravynOS` | `tools/build.sh` (target `system`) | В репозитории отсутствует. |
 | `share/mk/*` в корне | `tools/build.sh` | Есть только `BSD/share/mk`. |
 | `buildworld`, `buildkernel`, `kext`, `prelink` targets | `tools/build.sh` | В корневом `Makefile` их нет; только `world`. Скрипт устарел. |
-| CI workflows | `.github/workflows` | Нет. Проверять сборку автоматически нечем. |
+| CI workflows | `.github/workflows` | В форке добавлен `smoke.yml`: хост-проверки Metal (`host_smoke.sh`, `host_window.sh`) и `DMIHelper`. Полная сборка ОС не проверяется. |
 
 ## 3. Ожидаемое окружение (по Makefile и скриптам)
 
@@ -72,6 +72,22 @@ Phase 1 `FORK_ROADMAP.md` предполагает хост-стенд для Wi
 ни XNU, ни ZFS, ни ISO и позволяет итеративно править
 `CoreServices/WindowServer/*.m`, `Frameworks/Metal/src/mtl_raster.c`.
 
+Проверенные хост-команды (Linux, только `cc` + `libm` + `libdl`):
+
+```bash
+# Сцена с текстурами, blending, depth, линиями и точками -> build/frames/frame{0,1}.ppm
+./Frameworks/Metal/tests/host_smoke.sh
+
+# Окно в стиле macOS через программный Metal fallback -> build/window.ppm
+./Frameworks/Metal/tests/host_window.sh
+```
+
+`host_window.sh` собирает `test_window.c` + `mtl_raster.c` + `mtl_core.c` +
+`mtl_command.c`, рисует текстурированный quad с alpha blending (скруглённые
+углы, titlebar, traffic lights, тень) в `1280x800` BGRA8 и сам проверяет, что
+центр кадра — окно, а угол — фон. Это ещё не WindowServer и не SDL-окно:
+результат — PPM-файл, без VM, XNU, Mach IPC и реального композитора.
+
 ## 5. Запуск в QEMU — только если есть образ
 
 Команда из `README.md`, адаптированная для Linux:
@@ -101,8 +117,8 @@ echo 'screendump screenshot.ppm' | nc -U /tmp/qemu-monitor.sock
 
 ## 6. Definition of done для Phase 0
 
-- [ ] `docs/DEVELOPMENT.md` больше не содержит `/mnt/c/Users/...`.
-- [ ] `BUILDING.md` содержит реально проверенную команду сборки хотя бы одного компонента.
-- [ ] `PROVENANCE.md` описывает происхождение каталогов.
-- [ ] CI выполняет эту команду на чистом checkout.
+- [x] `docs/DEVELOPMENT.md` больше не содержит `/mnt/c/Users/...`.
+- [x] `BUILDING.md` содержит реально проверенную команду сборки хотя бы одного компонента.
+- [x] `PROVENANCE.md` описывает происхождение каталогов.
+- [x] CI выполняет эти команды на чистом checkout.
 - [ ] Артефакт (или инструкция, где взять `disk.img`) опубликован в Releases.

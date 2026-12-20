@@ -13,6 +13,13 @@ jobs:
       - name: Build and run Metal host smoke test
         run: ./Frameworks/Metal/tests/host_smoke.sh
 
+  metal-window:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and run Metal window fallback test
+        run: ./Frameworks/Metal/tests/host_window.sh
+
   dmihelper:
     runs-on: ubuntu-latest
     steps:
