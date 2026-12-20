@@ -11,6 +11,11 @@
 
 #include <Metal/MTLSoftware.h>
 
+#ifdef USE_SDL2
+#define SDL_MAIN_HANDLED
+#include <SDL.h>
+#endif
+
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -315,22 +320,12 @@ on_present(mtl_texture_t *drawable, void *context)
 }
 
 /* ------------------------------------------------------------------------- */
-/* main                                                                      */
+/* scene                                                                     */
 /* ------------------------------------------------------------------------- */
 
-int
-main(int argc, char **argv)
-{
-	const char *path = argc > 1 ? argv[1] : "build/window.ppm";
+typedef struct {
 	mtl_device_t *device;
-	mtl_texture_descriptor color_descriptor;
-	mtl_library_t *library;
-	mtl_render_pipeline_descriptor pipeline_descriptor;
-	mtl_sampler_descriptor sampler_descriptor;
 	mtl_command_queue_t *queue;
-	mtl_command_buffer_t *command_buffer;
-	mtl_render_pass_descriptor pass;
-	mtl_render_encoder_t *encoder;
 	mtl_texture_t *drawable;
 	mtl_texture_t *window_texture;
 	mtl_sampler_t *sampler;
@@ -339,22 +334,27 @@ main(int argc, char **argv)
 	mtl_buffer_t *window_uvs;
 	mtl_render_pipeline_t *pipeline_background;
 	mtl_render_pipeline_t *pipeline_window;
-	mtl_float4 tint = { 1.0f, 1.0f, 1.0f, 1.0f };
-	present_context present;
-	mtl_device_statistics statistics;
-	unsigned char *window_pixels;
-	uint32_t *drawable_pixels;
-	unsigned long bright_pixels = 0;
-	int center_bright;
-	int corner_dark;
-	int x, y;
+	mtl_float4 tint;
+} window_scene;
 
-	device = mtl_device_create();
-	if (device == NULL) {
+static int
+window_scene_init(window_scene *scene)
+{
+	mtl_texture_descriptor color_descriptor;
+	mtl_library_t *library;
+	mtl_render_pipeline_descriptor pipeline_descriptor;
+	mtl_sampler_descriptor sampler_descriptor;
+	unsigned char *window_pixels;
+
+	memset(scene, 0, sizeof(*scene));
+	scene->tint = mtl_make_float4(1.0f, 1.0f, 1.0f, 1.0f);
+
+	scene->device = mtl_device_create();
+	if (scene->device == NULL) {
 		fprintf(stderr, "no device\n");
-		return 1;
+		return -1;
 	}
-	printf("device: %s\n", mtl_device_name(device));
+	printf("device: %s\n", mtl_device_name(scene->device));
 
 	color_descriptor.pixel_format = MTLPixelFormatBGRA8Unorm;
 	color_descriptor.width = FRAME_WIDTH;
@@ -363,15 +363,15 @@ main(int argc, char **argv)
 	color_descriptor.usage = MTLTextureUsageRenderTarget |
 	    MTLTextureUsageShaderRead;
 	color_descriptor.storage_mode = MTLResourceStorageModeShared;
-	drawable = mtl_device_new_texture(device, &color_descriptor);
+	scene->drawable = mtl_device_new_texture(scene->device,
+	    &color_descriptor);
 
 	window_pixels = (unsigned char *)malloc(TEX_WIDTH * TEX_HEIGHT * 4);
 	if (window_pixels == NULL) {
 		fprintf(stderr, "out of memory\n");
-		return 1;
+		return -1;
 	}
 	make_window_texture(window_pixels);
-
 	{
 		mtl_texture_descriptor descriptor;
 
@@ -381,14 +381,15 @@ main(int argc, char **argv)
 		descriptor.depth = 1;
 		descriptor.usage = MTLTextureUsageShaderRead;
 		descriptor.storage_mode = MTLResourceStorageModeShared;
-		window_texture = mtl_device_new_texture(device, &descriptor);
-		mtl_texture_replace_region(window_texture,
+		scene->window_texture = mtl_device_new_texture(scene->device,
+		    &descriptor);
+		mtl_texture_replace_region(scene->window_texture,
 		    MTLRegionMake2D(0, 0, TEX_WIDTH, TEX_HEIGHT), window_pixels,
 		    TEX_WIDTH * 4);
 	}
 	free(window_pixels);
 
-	library = mtl_device_new_library(device);
+	library = mtl_device_new_library(scene->device);
 	mtl_library_add_function(library, "vs_colored", vs_colored);
 	mtl_library_add_function(library, "vs_textured", vs_textured);
 	mtl_library_add_fragment_function(library, "fs_varying", fs_varying);
@@ -403,7 +404,7 @@ main(int argc, char **argv)
 	    "vs_colored");
 	pipeline_descriptor.fragment_function = mtl_library_fragment_function(library,
 	    "fs_varying");
-	pipeline_background = mtl_device_new_render_pipeline(device,
+	scene->pipeline_background = mtl_device_new_render_pipeline(scene->device,
 	    &pipeline_descriptor);
 
 	pipeline_descriptor.vertex_function = mtl_library_vertex_function(library,
@@ -419,18 +420,19 @@ main(int argc, char **argv)
 	pipeline_descriptor.color_attachment.destination_alpha =
 	    MTLBlendFactorOneMinusSourceAlpha;
 	pipeline_descriptor.color_attachment.operation_alpha = MTLBlendOperationAdd;
-	pipeline_window = mtl_device_new_render_pipeline(device,
+	scene->pipeline_window = mtl_device_new_render_pipeline(scene->device,
 	    &pipeline_descriptor);
 
 	sampler_descriptor.min_filter = MTLSamplerMinMagFilterLinear;
 	sampler_descriptor.mag_filter = MTLSamplerMinMagFilterLinear;
 	sampler_descriptor.address_s = MTLSamplerAddressModeClampToEdge;
 	sampler_descriptor.address_t = MTLSamplerAddressModeClampToEdge;
-	sampler = mtl_device_new_sampler(device, &sampler_descriptor);
+	scene->sampler = mtl_device_new_sampler(scene->device,
+	    &sampler_descriptor);
 
-	background = mtl_device_new_buffer(device, 8 * 16);
-	window_positions = mtl_device_new_buffer(device, 4 * 16);
-	window_uvs = mtl_device_new_buffer(device, 4 * 8);
+	scene->background = mtl_device_new_buffer(scene->device, 8 * 16);
+	scene->window_positions = mtl_device_new_buffer(scene->device, 4 * 16);
+	scene->window_uvs = mtl_device_new_buffer(scene->device, 4 * 8);
 
 	{
 		float positions[4][4] = {
@@ -446,19 +448,13 @@ main(int argc, char **argv)
 			{ 0.120f, 0.145f, 0.215f, 1.0f },
 		};
 		unsigned char *bytes =
-		    (unsigned char *)mtl_buffer_contents(background);
+		    (unsigned char *)mtl_buffer_contents(scene->background);
 
 		memcpy(bytes, positions, sizeof(positions));
 		memcpy(bytes + 4 * 16, colors, sizeof(colors));
 	}
 
 	{
-		float positions[4][4] = {
-			{ -0.60f, -0.60f, 0.2f, 1.0f },
-			{  0.60f, -0.60f, 0.2f, 1.0f },
-			{ -0.60f,  0.60f, 0.2f, 1.0f },
-			{  0.60f,  0.60f, 0.2f, 1.0f },
-		};
 		float uvs[4][2] = {
 			{ 0.0f, 1.0f },
 			{ 1.0f, 1.0f },
@@ -466,16 +462,37 @@ main(int argc, char **argv)
 			{ 1.0f, 0.0f },
 		};
 
-		memcpy(mtl_buffer_contents(window_positions), positions,
-		    sizeof(positions));
-		memcpy(mtl_buffer_contents(window_uvs), uvs, sizeof(uvs));
+		memcpy(mtl_buffer_contents(scene->window_uvs), uvs,
+		    sizeof(uvs));
 	}
 
-	queue = mtl_device_new_command_queue(device);
-	command_buffer = mtl_command_queue_command_buffer(queue);
+	scene->queue = mtl_device_new_command_queue(scene->device);
+	return 0;
+}
+
+/* Render one frame; offset is in screen pixels (positive x right, y down). */
+static int
+window_scene_draw(window_scene *scene, float offset_x_px, float offset_y_px)
+{
+	mtl_command_buffer_t *command_buffer;
+	mtl_render_pass_descriptor pass;
+	mtl_render_encoder_t *encoder;
+	float dx = offset_x_px / (float)(FRAME_WIDTH / 2);
+	float dy = -offset_y_px / (float)(FRAME_HEIGHT / 2);
+	float positions[4][4] = {
+		{ -0.60f + dx, -0.60f + dy, 0.2f, 1.0f },
+		{  0.60f + dx, -0.60f + dy, 0.2f, 1.0f },
+		{ -0.60f + dx,  0.60f + dy, 0.2f, 1.0f },
+		{  0.60f + dx,  0.60f + dy, 0.2f, 1.0f },
+	};
+
+	memcpy(mtl_buffer_contents(scene->window_positions), positions,
+	    sizeof(positions));
+
+	command_buffer = mtl_command_queue_command_buffer(scene->queue);
 
 	memset(&pass, 0, sizeof(pass));
-	pass.color_attachment = drawable;
+	pass.color_attachment = scene->drawable;
 	pass.depth_attachment = NULL;
 	pass.color_load_action = MTLLoadActionClear;
 	pass.color_store_action = MTLStoreActionStore;
@@ -484,36 +501,50 @@ main(int argc, char **argv)
 	encoder = mtl_command_buffer_render_encoder(command_buffer, &pass);
 	if (encoder == NULL) {
 		fprintf(stderr, "cannot create render encoder\n");
-		return 1;
+		return -1;
 	}
 
-	mtl_render_encoder_set_pipeline(encoder, pipeline_background);
-	mtl_render_encoder_set_vertex_buffer(encoder, 0, background, 0);
-	mtl_render_encoder_set_vertex_buffer(encoder, 1, background, 4 * 16);
+	mtl_render_encoder_set_pipeline(encoder, scene->pipeline_background);
+	mtl_render_encoder_set_vertex_buffer(encoder, 0, scene->background, 0);
+	mtl_render_encoder_set_vertex_buffer(encoder, 1, scene->background,
+	    4 * 16);
 	mtl_render_encoder_draw_primitives(encoder, MTLPrimitiveTypeTriangleStrip,
 	    0, 4);
 
-	mtl_render_encoder_set_pipeline(encoder, pipeline_window);
-	mtl_render_encoder_set_vertex_buffer(encoder, 0, window_positions, 0);
-	mtl_render_encoder_set_vertex_buffer(encoder, 1, window_uvs, 0);
-	mtl_render_encoder_set_fragment_texture(encoder, 0, window_texture);
-	mtl_render_encoder_set_fragment_sampler_state(encoder, 0, sampler);
-	mtl_render_encoder_set_fragment_bytes(encoder, 0, &tint, sizeof(tint));
+	mtl_render_encoder_set_pipeline(encoder, scene->pipeline_window);
+	mtl_render_encoder_set_vertex_buffer(encoder, 0, scene->window_positions,
+	    0);
+	mtl_render_encoder_set_vertex_buffer(encoder, 1, scene->window_uvs, 0);
+	mtl_render_encoder_set_fragment_texture(encoder, 0,
+	    scene->window_texture);
+	mtl_render_encoder_set_fragment_sampler_state(encoder, 0, scene->sampler);
+	mtl_render_encoder_set_fragment_bytes(encoder, 0, &scene->tint,
+	    sizeof(scene->tint));
 	mtl_render_encoder_draw_primitives(encoder, MTLPrimitiveTypeTriangleStrip,
 	    0, 4);
 
 	mtl_render_encoder_end_encoding(encoder);
 
-	present.path = path;
-	mtl_set_present_handler(on_present, &present);
-	mtl_command_buffer_present(command_buffer, drawable);
+	mtl_command_buffer_present(command_buffer, scene->drawable);
 	mtl_command_buffer_commit(command_buffer);
 	mtl_command_buffer_wait_until_completed(command_buffer);
+	mtl_command_buffer_release(command_buffer);
+	return 0;
+}
 
-	/* Self-check: the background is dark, the window body is light.  Count
-	 * bright pixels and verify the centre/corner, so a blank frame or an
-	 * all-background frame fails the harness. */
-	drawable_pixels = (uint32_t *)mtl_texture_contents(drawable);
+/* Self-check: the background is dark, the window body is light.  Count
+ * bright pixels and verify the centre/corner, so a blank frame or an
+ * all-background frame fails the harness. */
+static int
+window_self_check(window_scene *scene)
+{
+	uint32_t *drawable_pixels =
+	    (uint32_t *)mtl_texture_contents(scene->drawable);
+	unsigned long bright_pixels = 0;
+	mtl_device_statistics statistics;
+	int center_bright, corner_dark;
+	int x, y;
+
 	for (y = 0; y < FRAME_HEIGHT; y++) {
 		for (x = 0; x < FRAME_WIDTH; x++) {
 			uint32_t p = drawable_pixels[y * FRAME_WIDTH + x];
@@ -542,7 +573,7 @@ main(int argc, char **argv)
 		corner_dark = (kr + kg + kb) < 3 * 100;
 	}
 
-	mtl_device_get_statistics(device, &statistics);
+	mtl_device_get_statistics(scene->device, &statistics);
 	printf("draw calls %lu, triangles %lu, fragments %lu\n",
 	    statistics.draw_calls, statistics.triangles, statistics.fragments);
 	printf("bright pixels %lu (%.1f%%), centre=%s, corner=%s\n",
@@ -554,7 +585,244 @@ main(int argc, char **argv)
 	if (bright_pixels < (unsigned long)(FRAME_WIDTH * FRAME_HEIGHT / 10) ||
 	    !center_bright || !corner_dark) {
 		fprintf(stderr, "window fallback render failed self-check\n");
-		return 1;
+		return -1;
 	}
 	return 0;
+}
+
+#ifdef USE_SDL2
+
+typedef struct {
+	SDL_Texture *texture;
+	int presented;
+} sdl_present_context;
+
+static void
+sdl_on_present(mtl_texture_t *drawable, void *context)
+{
+	sdl_present_context *present = (sdl_present_context *)context;
+	const void *pixels = mtl_texture_contents(drawable);
+
+	if (present == NULL || present->texture == NULL || pixels == NULL) {
+		return;
+	}
+	if (SDL_UpdateTexture(present->texture, NULL, pixels,
+	    FRAME_WIDTH * 4) != 0) {
+		fprintf(stderr, "SDL_UpdateTexture failed: %s\n", SDL_GetError());
+		return;
+	}
+	present->presented++;
+}
+
+static int
+run_sdl(window_scene *scene, int max_frames, int animate)
+{
+	SDL_Window *window;
+	SDL_Renderer *renderer;
+	SDL_Texture *texture;
+	sdl_present_context present;
+	SDL_DisplayMode mode;
+	Uint32 start;
+	int win_w = FRAME_WIDTH;
+	int win_h = FRAME_HEIGHT;
+	int frame = 0;
+	int checked = 0;
+	int failed = 0;
+	int running = 1;
+
+	SDL_SetMainReady();
+	if (SDL_Init(SDL_INIT_VIDEO) != 0) {
+		fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
+		fprintf(stderr, "Use --ppm <file> for offscreen rendering.\n");
+		return 1;
+	}
+	if (SDL_GetDesktopDisplayMode(0, &mode) == 0) {
+		int max_w = mode.w * 4 / 5;
+		int max_h = mode.h * 4 / 5;
+
+		if (win_w > max_w) {
+			win_h = win_h * max_w / win_w;
+			win_w = max_w;
+		}
+		if (win_h > max_h) {
+			win_w = win_w * max_h / win_h;
+			win_h = max_h;
+		}
+	}
+
+	SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "1");
+	window = SDL_CreateWindow(
+	    "DarwinOS - Metal Software Fallback (ESC/Q to quit)",
+	    SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, win_w, win_h,
+	    SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI);
+	if (window == NULL) {
+		fprintf(stderr, "SDL_CreateWindow failed: %s\n", SDL_GetError());
+		SDL_Quit();
+		return 1;
+	}
+	renderer = SDL_CreateRenderer(window, -1,
+	    SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
+	if (renderer == NULL) {
+		renderer = SDL_CreateRenderer(window, -1, SDL_RENDERER_SOFTWARE);
+	}
+	if (renderer == NULL) {
+		fprintf(stderr, "SDL_CreateRenderer failed: %s\n", SDL_GetError());
+		SDL_DestroyWindow(window);
+		SDL_Quit();
+		return 1;
+	}
+	SDL_RenderSetLogicalSize(renderer, FRAME_WIDTH, FRAME_HEIGHT);
+	texture = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888,
+	    SDL_TEXTUREACCESS_STREAMING, FRAME_WIDTH, FRAME_HEIGHT);
+	if (texture == NULL) {
+		fprintf(stderr, "SDL_CreateTexture failed: %s\n", SDL_GetError());
+		SDL_DestroyRenderer(renderer);
+		SDL_DestroyWindow(window);
+		SDL_Quit();
+		return 1;
+	}
+	memset(&present, 0, sizeof(present));
+	present.texture = texture;
+	mtl_set_present_handler(sdl_on_present, &present);
+	printf("SDL window %dx%d, video driver: %s\n", win_w, win_h,
+	    SDL_GetCurrentVideoDriver());
+	fflush(stdout);
+
+	start = SDL_GetTicks();
+	while (running) {
+		SDL_Event event;
+		float ox = 0.0f;
+		float oy = 0.0f;
+
+		while (SDL_PollEvent(&event)) {
+			if (event.type == SDL_QUIT) {
+				running = 0;
+			} else if (event.type == SDL_KEYDOWN) {
+				SDL_Keycode key = event.key.keysym.sym;
+
+				if (key == SDLK_ESCAPE || key == SDLK_q) {
+					running = 0;
+				}
+			}
+		}
+		if (!running) {
+			break;
+		}
+
+		if (animate) {
+			double t = (double)(SDL_GetTicks() - start) / 1000.0;
+
+			ox = 14.0f * (float)sin(t * 0.9);
+			oy = 8.0f * (float)sin(t * 1.3);
+		}
+		if (window_scene_draw(scene, ox, oy) != 0) {
+			failed = 1;
+			break;
+		}
+		if (!checked) {
+			if (window_self_check(scene) != 0) {
+				failed = 1;
+				break;
+			}
+			checked = 1;
+		}
+		SDL_RenderClear(renderer);
+		SDL_RenderCopy(renderer, texture, NULL, NULL);
+		SDL_RenderPresent(renderer);
+		frame++;
+		if (max_frames > 0 && frame >= max_frames) {
+			break;
+		}
+
+		/* ~60 fps pacing; harmless when the driver already vsyncs */
+		{
+			Uint32 target = start + (Uint32)((unsigned long)frame * 1000UL / 60UL);
+			Uint32 now = SDL_GetTicks();
+
+			if (now < target) {
+				SDL_Delay(target - now);
+			}
+		}
+	}
+
+	printf("SDL frames presented %d\n", present.presented);
+	if (!failed && frame > 0 && present.presented < frame) {
+		fprintf(stderr, "present handler missed frames: %d of %d\n",
+		    present.presented, frame);
+		failed = 1;
+	}
+	SDL_DestroyTexture(texture);
+	SDL_DestroyRenderer(renderer);
+	SDL_DestroyWindow(window);
+	SDL_Quit();
+	return failed ? 1 : 0;
+}
+
+#endif /* USE_SDL2 */
+
+/* ------------------------------------------------------------------------- */
+/* main                                                                      */
+/* ------------------------------------------------------------------------- */
+
+int
+main(int argc, char **argv)
+{
+	window_scene scene;
+	present_context present;
+	const char *ppm_path = "build/window.ppm";
+	int ppm_mode = 0;
+#ifdef USE_SDL2
+	int max_frames = 0;
+	int animate = 1;
+	int i;
+
+	for (i = 1; i < argc; i++) {
+		if (strcmp(argv[i], "--ppm") == 0 && i + 1 < argc) {
+			ppm_path = argv[++i];
+			ppm_mode = 1;
+		} else if (strcmp(argv[i], "--frames") == 0 && i + 1 < argc) {
+			max_frames = atoi(argv[++i]);
+		} else if (strcmp(argv[i], "--static") == 0) {
+			animate = 0;
+		} else if (strcmp(argv[i], "--help") == 0 ||
+		    strcmp(argv[i], "-h") == 0) {
+			printf("usage: %s [--ppm <file>] [--frames N] [--static]\n",
+			    argv[0]);
+			printf("  (no args)     open an SDL2 window (ESC/Q quits)\n");
+			printf("  --ppm <file>  render one frame offscreen to a PPM\n");
+			printf("  --frames N    quit after N presented frames\n");
+			printf("  --static      disable the floating animation\n");
+			return 0;
+		} else if (argv[i][0] != '-') {
+			ppm_path = argv[i];
+			ppm_mode = 1;
+		} else {
+			fprintf(stderr, "unknown option: %s\n", argv[i]);
+			return 1;
+		}
+	}
+#else
+	if (argc > 1) {
+		ppm_path = argv[1];
+	}
+	ppm_mode = 1;
+#endif
+	(void)ppm_mode;
+
+	if (window_scene_init(&scene) != 0) {
+		return 1;
+	}
+
+#ifdef USE_SDL2
+	if (!ppm_mode) {
+		return run_sdl(&scene, max_frames, animate);
+	}
+#endif
+
+	present.path = ppm_path;
+	mtl_set_present_handler(on_present, &present);
+	if (window_scene_draw(&scene, 0.0f, 0.0f) != 0) {
+		return 1;
+	}
+	return window_self_check(&scene) == 0 ? 0 : 1;
 }

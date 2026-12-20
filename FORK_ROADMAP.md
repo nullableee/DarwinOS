@@ -45,6 +45,13 @@ blending, and the "varying[0] is colour" fast path that bypassed the fragment
 shader for textured pipelines; also eliminated the double-blended diagonal seam
 between triangles of a strip. This is still an offscreen PPM, not WindowServer.
 
+Progress (2026-12-20, later): added a real host window via SDL2
+(`test_window.c -DUSE_SDL2`, `host_window_sdl.sh`): presentation goes through
+`mtl_command_buffer_present()` → `mtl_set_present_handler()`, with Wayland/X11
+and a headless `dummy` driver for CI. Confirmed on Wayland (180 frames) and X11
+(60 frames). This is presentation only; `CoreServices/WindowServer` is still not
+compiled or involved.
+
 - [x] Add `PROVENANCE.md`: directory → upstream project → license → copyright notices.
 - [x] Replace machine-specific paths in `docs/DEVELOPMENT.md` with repo-relative steps.
 - [x] Add `BUILDING.md`: exact host OS, tool versions, commands, expected artifacts.
@@ -58,6 +65,8 @@ Pick `CoreServices/WindowServer` as the first target:
 
 - [ ] Build a host-side harness (SDL framebuffer) so the compositor can be
       developed without booting the full OS.
+      Partial progress: SDL2 host presentation of the Metal fallback works
+      (`host_window_sdl.sh`); WindowServer sources are not yet built into it.
 - [ ] Extract Mach IPC / RPC protocol into a separately testable module.
 - [ ] Add unit tests for corner rasterization / dirty-rect handling.
 - [ ] Only then integrate changes back into the full build.

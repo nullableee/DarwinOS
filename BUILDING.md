@@ -31,7 +31,7 @@
 | `Makefile.ravynOS` | `tools/build.sh` (target `system`) | В репозитории отсутствует. |
 | `share/mk/*` в корне | `tools/build.sh` | Есть только `BSD/share/mk`. |
 | `buildworld`, `buildkernel`, `kext`, `prelink` targets | `tools/build.sh` | В корневом `Makefile` их нет; только `world`. Скрипт устарел. |
-| CI workflows | `.github/workflows` | В форке добавлен `smoke.yml`: хост-проверки Metal (`host_smoke.sh`, `host_window.sh`) и `DMIHelper`. Полная сборка ОС не проверяется. |
+| CI workflows | `.github/workflows` | В форке добавлен `smoke.yml`: хост-проверки Metal (`host_smoke.sh`, `host_window.sh`, headless SDL-презентация) и `DMIHelper`. Полная сборка ОС не проверяется. |
 
 ## 3. Ожидаемое окружение (по Makefile и скриптам)
 
@@ -85,8 +85,39 @@ Phase 1 `FORK_ROADMAP.md` предполагает хост-стенд для Wi
 `host_window.sh` собирает `test_window.c` + `mtl_raster.c` + `mtl_core.c` +
 `mtl_command.c`, рисует текстурированный quad с alpha blending (скруглённые
 углы, titlebar, traffic lights, тень) в `1280x800` BGRA8 и сам проверяет, что
-центр кадра — окно, а угол — фон. Это ещё не WindowServer и не SDL-окно:
-результат — PPM-файл, без VM, XNU, Mach IPC и реального композитора.
+центр кадра — окно, а угол — фон. Это offscreen-рендер в PPM, без VM, XNU,
+Mach IPC и композитора.
+
+### 4.4 Настоящее окно на хосте через SDL2 (опционально)
+
+`host_window_sdl.sh` собирает тот же `test_window.c` с `-DUSE_SDL2`, открывает
+обычное окно рабочего стола (Wayland или X11) и показывает кадры, которые
+программный Metal-фоллбэк отдаёт через `mtl_command_buffer_present()` →
+`mtl_set_present_handler()`. Это хост-оболочка презентации, а не
+`CoreServices/WindowServer`: XNU, Mach IPC и системный композитор не
+участвуют. SDL2 в репозиторий не вендорится, нужен системный пакет
+(`libsdl2-dev` в Debian/Ubuntu, `sdl2` в Arch/Homebrew; лицензия zlib).
+
+```bash
+# Открыть окно (ESC или Q — выход; анимация «плавающего» окна включена)
+./Frameworks/Metal/tests/host_window_sdl.sh
+
+# Без анимации / автоматический выход после N кадров
+./Frameworks/Metal/tests/host_window_sdl.sh --static
+./Frameworks/Metal/tests/host_window_sdl.sh --frames 180
+
+# Headless-проверка для CI (драйвер dummy, реального дисплея не нужно)
+SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy \
+  ./Frameworks/Metal/tests/host_window_sdl.sh --frames 3
+
+# Offscreen PPM через ту же SDL-сборку
+./Frameworks/Metal/tests/host_window_sdl.sh --ppm /tmp/window.ppm
+```
+
+Проверено локально (2026-12-20): драйверы `wayland` (1280x800, 180 кадров),
+`x11` (1280x800, 60 кадров) и `dummy` (819x511, 3 кадра); `--ppm` даёт
+побайтово тот же файл, что и `host_window.sh`. Сборка с `-Wall -Wextra`
+предупреждений в `test_window.c` не даёт.
 
 ## 5. Запуск в QEMU — только если есть образ
 
