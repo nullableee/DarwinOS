@@ -546,9 +546,15 @@ depth_write(mtl_render_state *state, long x, long y, float depth)
 	state->depth->depth_values[y * (long)state->depth->width + x] = depth;
 }
 
+/* shared_edges: bit k marks the edge opposite vertex k as an internal edge
+ * shared with the neighbouring triangle of a strip/fan.  Coverage AA is
+ * only applied to silhouette edges; shared edges are partitioned by a
+ * top-left rule instead, so two adjacent triangles never blend the same
+ * edge pixel twice (which used to leave a visible diagonal seam). */
 static void
 raster_triangle(mtl_render_state *state, const mtl_vertex_out *first,
-    const mtl_vertex_out *second, const mtl_vertex_out *third)
+    const mtl_vertex_out *second, const mtl_vertex_out *third,
+    unsigned int shared_edges)
 {
 	const mtl_vertex_out *vertex[3];
 	mtl_window_vertex window[3];
@@ -591,6 +597,9 @@ raster_triangle(mtl_render_state *state, const mtl_vertex_out *first,
 
 		window[1] = window[2];
 		window[2] = swap;
+		if ((shared_edges & 2u) != (shared_edges & 4u)) {
+			shared_edges ^= 6u; /* bits 1 and 2 swap with vertices */
+		}
 		area = -area;
 	}
 	inverse_area = 1.0f / area;
@@ -642,6 +651,17 @@ raster_triangle(mtl_render_state *state, const mtl_vertex_out *first,
 	float len2 = sqrtf(dw2_dx * dw2_dx + dw2_dy * dw2_dy);
 	float inv_len2 = len2 > 1e-7f ? (1.0f / len2) : 0.0f;
 
+	/* top-left edge ownership for shared edges (window y points down) */
+	int edge_top_left[3];
+	for (i = 0; i < 3; i++) {
+		const mtl_window_vertex *a = &window[(i + 1) % 3];
+		const mtl_window_vertex *b = &window[(i + 2) % 3];
+		float ex = b->x - a->x;
+		float ey = b->y - a->y;
+
+		edge_top_left[i] = (ey > 0.0f) || (ey == 0.0f && ex > 0.0f);
+	}
+
 	mtl_fragment_in input;
 	prepare_fragment_input(state, &input, mtl_make_float4(0.0f, 0.0f, 0.0f, 1.0f));
 
@@ -659,139 +679,8 @@ raster_triangle(mtl_render_state *state, const mtl_vertex_out *first,
 	}
 
 	int is_ortho = (window[0].inv_w == 1.0f && window[1].inv_w == 1.0f && window[2].inv_w == 1.0f);
-	int fast_color_path = (is_ortho && (state->depth == NULL || state->depth->depth_values == NULL) &&
-	    active_varyings == 1 && state->pipeline->write_mask == MTLColorWriteMaskAll);
-
-	mtl_float4 C0 = window[0].varying[0];
-	mtl_float4 C1 = window[1].varying[0];
-	mtl_float4 C2 = window[2].varying[0];
-
-	float dr_dx = dw0_dx * C0.x + dw1_dx * C1.x + dw2_dx * C2.x;
-	float dg_dx = dw0_dx * C0.y + dw1_dx * C1.y + dw2_dx * C2.y;
-	float db_dx = dw0_dx * C0.z + dw1_dx * C1.z + dw2_dx * C2.z;
 
 	state->triangles++;
-
-	if (fast_color_path && state->color && state->color->pixels) {
-		float dd0_dx = dw0_dx * inv_len0;
-		float dd1_dx = dw1_dx * inv_len1;
-		float dd2_dx = dw2_dx * inv_len2;
-		long width = (long)state->color->width;
-
-		int32_t dr_fix = (int32_t)(dr_dx * 255.0f * 65536.0f);
-		int32_t dg_fix = (int32_t)(dg_dx * 255.0f * 65536.0f);
-		int32_t db_fix = (int32_t)(db_dx * 255.0f * 65536.0f);
-
-		float w0_base_0 = (window[1].x * window[2].y - window[1].y * window[2].x) * inverse_area;
-		float w1_base_0 = (window[2].x * window[0].y - window[2].y * window[0].x) * inverse_area;
-
-		for (py = y0; py <= y1; py++) {
-			float fy = (float)py + 0.5f;
-
-			float w0_at_0 = w0_base_0 + fy * dw0_dy;
-			float w1_at_0 = w1_base_0 + fy * dw1_dy;
-			float w2_at_0 = 1.0f - w0_at_0 - w1_at_0;
-
-			/* Exact continuous convex half-plane span bounds: 0 clipping at all angles */
-			float x_min_f = -1e9f;
-			float x_max_f = 1e9f;
-			int skip_scanline = 0;
-			const float aa_margin = 0.55f;
-
-			/* Edge 0 */
-			float rhs0 = -aa_margin * len0 - w0_at_0;
-			if (dw0_dx > 1e-7f) {
-				float b = rhs0 / dw0_dx;
-				if (b > x_min_f) x_min_f = b;
-			} else if (dw0_dx < -1e-7f) {
-				float b = rhs0 / dw0_dx;
-				if (b < x_max_f) x_max_f = b;
-			} else if (rhs0 > 0.0f) {
-				skip_scanline = 1;
-			}
-
-			/* Edge 1 */
-			float rhs1 = -aa_margin * len1 - w1_at_0;
-			if (dw1_dx > 1e-7f) {
-				float b = rhs1 / dw1_dx;
-				if (b > x_min_f) x_min_f = b;
-			} else if (dw1_dx < -1e-7f) {
-				float b = rhs1 / dw1_dx;
-				if (b < x_max_f) x_max_f = b;
-			} else if (rhs1 > 0.0f) {
-				skip_scanline = 1;
-			}
-
-			/* Edge 2 */
-			float rhs2 = -aa_margin * len2 - w2_at_0;
-			if (dw2_dx > 1e-7f) {
-				float b = rhs2 / dw2_dx;
-				if (b > x_min_f) x_min_f = b;
-			} else if (dw2_dx < -1e-7f) {
-				float b = rhs2 / dw2_dx;
-				if (b < x_max_f) x_max_f = b;
-			} else if (rhs2 > 0.0f) {
-				skip_scanline = 1;
-			}
-
-			if (skip_scanline || x_min_f > x_max_f) {
-				continue;
-			}
-
-			long span_x0 = (long)floorf(x_min_f) - 1;
-			long span_x1 = (long)ceilf(x_max_f) + 1;
-			if (span_x0 < x0) span_x0 = x0;
-			if (span_x1 > x1) span_x1 = x1;
-			if (span_x0 > span_x1) continue;
-
-			uint32_t *dest_row = &state->color->pixels[py * width];
-
-			float fx_start = (float)span_x0 + 0.5f;
-			float row_w0 = w0_at_0 + fx_start * dw0_dx;
-			float row_w1 = w1_at_0 + fx_start * dw1_dx;
-			float w2_init = 1.0f - row_w0 - row_w1;
-
-			float cur_d0 = row_w0 * inv_len0;
-			float cur_d1 = row_w1 * inv_len1;
-			float cur_d2 = w2_init * inv_len2;
-
-			int32_t r_fix = (int32_t)((row_w0 * C0.x + row_w1 * C1.x + w2_init * C2.x) * 255.0f * 65536.0f);
-			int32_t g_fix = (int32_t)((row_w0 * C0.y + row_w1 * C1.y + w2_init * C2.y) * 255.0f * 65536.0f);
-			int32_t b_fix = (int32_t)((row_w0 * C0.z + row_w1 * C1.z + w2_init * C2.z) * 255.0f * 65536.0f);
-
-			for (px = span_x0; px <= span_x1; px++) {
-				if (cur_d0 >= -0.5f && cur_d1 >= -0.5f && cur_d2 >= -0.5f) {
-					float min_d = cur_d0 < cur_d1 ? cur_d0 : cur_d1;
-					if (cur_d2 < min_d) min_d = cur_d2;
-					if (min_d >= 0.5f) {
-						/* Solid interior: fast pure bitwise RGB store */
-						dest_row[px] = 0xff000000 | (r_fix & 0x00ff0000) | ((g_fix >> 8) & 0x0000ff00) | ((b_fix >> 16) & 0x000000ff);
-						state->fragments++;
-					} else {
-						/* Subpixel cubic Hermite smoothstep edge */
-						float t = min_d + 0.5f;
-						float cov = t * t * (3.0f - 2.0f * t);
-						uint32_t bg = dest_row[px];
-						float bg_b = (float)(bg & 0xff);
-						float bg_g = (float)((bg >> 8) & 0xff);
-						float bg_r = (float)((bg >> 16) & 0xff);
-						float cur_r = (float)r_fix * (1.0f / (255.0f * 65536.0f));
-						float cur_g = (float)g_fix * (1.0f / (255.0f * 65536.0f));
-						float cur_b = (float)b_fix * (1.0f / (255.0f * 65536.0f));
-						float inv_cov = 1.0f - cov;
-						uint8_t out_r = (uint8_t)(cur_r * 255.0f * cov + bg_r * inv_cov);
-						uint8_t out_g = (uint8_t)(cur_g * 255.0f * cov + bg_g * inv_cov);
-						uint8_t out_b = (uint8_t)(cur_b * 255.0f * cov + bg_b * inv_cov);
-						dest_row[px] = 0xff000000 | ((uint32_t)out_r << 16) | ((uint32_t)out_g << 8) | out_b;
-						state->fragments++;
-					}
-				}
-				cur_d0 += dd0_dx; cur_d1 += dd1_dx; cur_d2 += dd2_dx;
-				r_fix += dr_fix; g_fix += dg_fix; b_fix += db_fix;
-			}
-		}
-		return;
-	}
 
 	for (py = y0; py <= y1; py++) {
 		float fy = (float)py + 0.5f;
@@ -843,63 +732,6 @@ raster_triangle(mtl_render_state *state, const mtl_vertex_out *first,
 		uint32_t *dest_row = (state->color && state->color->pixels) ?
 		    &state->color->pixels[py * (long)state->color->width + span_x0] : NULL;
 
-		if (fast_color_path && dest_row != NULL) {
-			float w0_init = row_w0;
-			float w1_init = row_w1;
-			float w2_init = 1.0f - w0_init - w1_init;
-
-			float cur_r = w0_init * C0.x + w1_init * C1.x + w2_init * C2.x;
-			float cur_g = w0_init * C0.y + w1_init * C1.y + w2_init * C2.y;
-			float cur_b = w0_init * C0.z + w1_init * C1.z + w2_init * C2.z;
-
-			for (px = span_x0; px <= span_x1; px++) {
-				float center_w0 = row_w0;
-				float center_w1 = row_w1;
-				row_w0 += dw0_dx;
-				row_w1 += dw1_dx;
-
-				float r = cur_r;
-				float g = cur_g;
-				float b = cur_b;
-				cur_r += dr_dx;
-				cur_g += dg_dx;
-				cur_b += db_dx;
-
-				float d0 = center_w0 * inv_len0;
-				if (d0 < -0.5f) continue;
-				float d1 = center_w1 * inv_len1;
-				if (d1 < -0.5f) continue;
-				float center_w2 = 1.0f - center_w0 - center_w1;
-				float d2 = center_w2 * inv_len2;
-				if (d2 < -0.5f) continue;
-
-				float min_d = d0 < d1 ? d0 : d1;
-				if (d2 < min_d) min_d = d2;
-
-				if (min_d >= 0.5f) {
-					uint8_t ur = (uint8_t)(r * 255.0f);
-					uint8_t ug = (uint8_t)(g * 255.0f);
-					uint8_t ub = (uint8_t)(b * 255.0f);
-					dest_row[px - span_x0] = (0xff000000) | ((uint32_t)ur << 16) | ((uint32_t)ug << 8) | (uint32_t)ub;
-					state->fragments++;
-				} else {
-					float t = min_d + 0.5f;
-					float cov = t * t * (3.0f - 2.0f * t);
-					uint32_t bg = dest_row[px - span_x0];
-					float bg_b = (float)(bg & 0xff);
-					float bg_g = (float)((bg >> 8) & 0xff);
-					float bg_r = (float)((bg >> 16) & 0xff);
-					float inv_cov = 1.0f - cov;
-					uint8_t out_r = (uint8_t)(r * 255.0f * cov + bg_r * inv_cov);
-					uint8_t out_g = (uint8_t)(g * 255.0f * cov + bg_g * inv_cov);
-					uint8_t out_b = (uint8_t)(b * 255.0f * cov + bg_b * inv_cov);
-					dest_row[px - span_x0] = (0xff000000) | ((uint32_t)out_r << 16) | ((uint32_t)out_g << 8) | (uint32_t)out_b;
-					state->fragments++;
-				}
-			}
-			continue;
-		}
-
 		for (px = span_x0; px <= span_x1; px++) {
 			float fx = (float)px + 0.5f;
 			float inverse_w, correction0, correction1, correction2;
@@ -911,22 +743,37 @@ raster_triangle(mtl_render_state *state, const mtl_vertex_out *first,
 			row_w0 += dw0_dx;
 			row_w1 += dw1_dx;
 
-			float d0 = center_w0 * inv_len0;
-			if (d0 < -0.5f) {
-				continue;
-			}
-			float d1 = center_w1 * inv_len1;
-			if (d1 < -0.5f) {
-				continue;
-			}
+			float d[3];
 			float center_w2 = 1.0f - center_w0 - center_w1;
-			float d2 = center_w2 * inv_len2;
-			if (d2 < -0.5f) {
+
+			d[0] = center_w0 * inv_len0;
+			d[1] = center_w1 * inv_len1;
+			d[2] = center_w2 * inv_len2;
+
+			float min_d = 1e9f;
+			int inside = 1;
+			for (k = 0; k < 3; k++) {
+				if ((shared_edges & (1u << k)) != 0) {
+					/* internal edge: hard, top-left partition
+					 * with the neighbouring triangle */
+					if (d[k] < 0.0f ||
+					    (d[k] == 0.0f && !edge_top_left[k])) {
+						inside = 0;
+						break;
+					}
+				} else {
+					if (d[k] < -0.5f) {
+						inside = 0;
+						break;
+					}
+					if (d[k] < min_d) {
+						min_d = d[k];
+					}
+				}
+			}
+			if (!inside) {
 				continue;
 			}
-
-			float min_d = d0 < d1 ? d0 : d1;
-			if (d2 < min_d) min_d = d2;
 
 			float coverage = 1.0f;
 			if (min_d < 0.5f) {
@@ -1109,145 +956,35 @@ mtl_raster_draw(mtl_render_state *state, MTLPrimitiveType primitive_type,
 			state->pipeline->vertex_function(&input, &vertices[i]);
 		}
 
-		/* Accelerated Metal pipeline for 2D textured UI quads (WindowServer / AppKit) */
-		int can_accel = (primitive_type == MTLPrimitiveTypeTriangleStrip && vertex_count == 4 &&
-		    state->fragment_textures[0] != NULL &&
-		    state->fragment_textures[0]->pixels != NULL &&
-		    state->color != NULL && state->color->pixels != NULL);
-		if (!can_accel) {
-			fprintf(stderr, "mtl_quad: CANNOT accel prim=%d vc=%lu tex=%p pix=%p col=%p cpix=%p\n",
-			    (int)primitive_type, vertex_count, state->fragment_textures[0],
-			    state->fragment_textures[0] ? state->fragment_textures[0]->pixels : NULL,
-			    state->color, state->color ? state->color->pixels : NULL);
-		}
-		if (can_accel) {
-			mtl_window_vertex w0, w1, w2, w3;
-			if (to_window_space(state, &vertices[0], &w0) &&
-			    to_window_space(state, &vertices[1], &w1) &&
-			    to_window_space(state, &vertices[2], &w2) &&
-			    to_window_space(state, &vertices[3], &w3)) {
-				long qx0 = (long)roundf(w0.x < w2.x ? w0.x : w2.x);
-				long qx1 = (long)roundf(w1.x > w3.x ? w1.x : w3.x);
-				long qy0 = (long)roundf(w0.y < w1.y ? w0.y : w1.y);
-				long qy1 = (long)roundf(w2.y > w3.y ? w2.y : w3.y);
-				long qw = qx1 - qx0;
-				long qh = qy1 - qy0;
-
-				if (qw > 0 && qh > 0) {
-					long cx0, cy0, cx1, cy1;
-					scissor_bounds(state, &cx0, &cy0, &cx1, &cy1);
-					if (qx0 > cx0) cx0 = qx0;
-					if (qy0 > cy0) cy0 = qy0;
-					if (qx1 - 1 < cx1) cx1 = qx1 - 1;
-					if (qy1 - 1 < cy1) cy1 = qy1 - 1;
-
-					if (cx0 <= cx1 && cy0 <= cy1) {
-						const mtl_texture_t *tex = state->fragment_textures[0];
-						const uint32_t *src_pixels = tex->pixels;
-						uint32_t *dst_pixels = state->color->pixels;
-						long dst_w = (long)state->color->width;
-						long src_w = (long)tex->width;
-						long src_h = (long)tex->height;
-						const float R = 16.0f;
-						const float R_outer = 16.5f;
-						const float R_inner = 15.5f;
-						long py, px;
-
-						for (py = cy0; py <= cy1; py++) {
-							long rel_y = py - qy0;
-							if (rel_y < 0 || rel_y >= src_h) continue;
-
-							int topc = rel_y < 16;
-							int botc = rel_y >= (qh - 16);
-							uint32_t *dst_row = &dst_pixels[py * dst_w];
-							const uint32_t *src_row = &src_pixels[rel_y * src_w];
-
-							if (!topc && !botc) {
-								/* Solid interior span: ALWAYS memcpy even under scissor */
-								long cur_dst_x = cx0;
-								long rel_x_start = cur_dst_x - qx0;
-								long span_len = cx1 - cur_dst_x + 1;
-								if (rel_x_start < 0) {
-									span_len += rel_x_start;
-									cur_dst_x -= rel_x_start;
-									rel_x_start = 0;
-								}
-								if (rel_x_start + span_len > src_w) {
-									span_len = src_w - rel_x_start;
-								}
-								if (span_len > 0) {
-									memcpy(&dst_row[cur_dst_x], &src_row[rel_x_start], (size_t)span_len * 4);
-									state->fragments += (unsigned long)span_len;
-								}
-								continue;
-							}
-
-							/* Corners band (analytical subpixel AA, zero-sqrt) */
-							float cy_corner = topc ? R : ((float)qh - R);
-							float ry = (float)rel_y + 0.5f - cy_corner;
-							float ry2 = ry * ry;
-
-							for (px = cx0; px <= cx1; px++) {
-								long rel_x = px - qx0;
-								if (rel_x < 0 || rel_x >= src_w) continue;
-
-								int lcol = rel_x < 16;
-								int rcol = rel_x >= (qw - 16);
-
-								if (lcol || rcol) {
-									float cx_corner = lcol ? R : ((float)qw - R);
-									float rx = (float)rel_x + 0.5f - cx_corner;
-									float d2 = rx * rx + ry2;
-									if (d2 >= 272.25f) {
-										/* Outside window radius: keep whatever is underneath (shadow or lower window) */
-										continue;
-									}
-									if (d2 > 240.25f) {
-										float cov = (272.25f - d2) * 0.03125f;
-										uint32_t s = src_row[rel_x];
-										uint32_t d = dst_row[px]; /* Blend with whatever is underneath */
-										unsigned sa = (unsigned)(((s >> 24) & 0xffu) * cov);
-										unsigned inv = 255u - sa;
-										unsigned r = (((s >> 16) & 0xffu) * sa + ((d >> 16) & 0xffu) * inv + 127u) / 255u;
-										unsigned g = (((s >> 8) & 0xffu) * sa + ((d >> 8) & 0xffu) * inv + 127u) / 255u;
-										unsigned b = ((s & 0xffu) * sa + (d & 0xffu) * inv + 127u) / 255u;
-										dst_row[px] = 0xff000000u | (r << 16) | (g << 8) | b;
-										state->fragments++;
-										continue;
-									}
-								}
-								dst_row[px] = src_row[rel_x];
-								state->fragments++;
-							}
-						}
-						state->triangles += 2;
-						// fprintf(stderr, "mtl_quad: ACCEL DONE qw=%ld qh=%ld frags=%lu\n", qw, qh, state->fragments);
-						continue; /* Next instance */
-					} else {
-						fprintf(stderr, "mtl_quad: scissor clipped out cx=%ld..%ld cy=%ld..%ld\n", cx0, cx1, cy0, cy1);
-						continue;
-					}
-				}
-			} else {
-				fprintf(stderr, "mtl_quad: to_window_space failed\n");
-			}
-		}
-
 		switch (primitive_type) {
 		case MTLPrimitiveTypeTriangle:
 			for (i = 0; i + 2 < vertex_count; i += 3) {
 				raster_triangle(state, &vertices[i], &vertices[i + 1],
-				    &vertices[i + 2]);
+				    &vertices[i + 2], 0);
 			}
 			break;
 		case MTLPrimitiveTypeTriangleStrip:
 			for (i = 0; i + 2 < vertex_count; i++) {
+				unsigned int shared = 0;
+
+				/* the edge (v[i], v[i+1]) is shared with the
+				 * previous triangle; (v[i+1], v[i+2]) with the
+				 * next one */
+				if (i > 0) {
+					shared |= 4u; /* opposite third argument */
+				}
+				if (i + 3 < vertex_count) {
+					/* even: edge(second, third) = opposite first;
+					 * odd:  edge(first, third)  = opposite second */
+					shared |= (i & 1) == 0 ? 1u : 2u;
+				}
 				if ((i & 1) == 0) {
 					raster_triangle(state, &vertices[i],
-					    &vertices[i + 1], &vertices[i + 2]);
+					    &vertices[i + 1], &vertices[i + 2],
+					    shared);
 				} else {
 					raster_triangle(state, &vertices[i + 1],
-					    &vertices[i], &vertices[i + 2]);
+					    &vertices[i], &vertices[i + 2], shared);
 				}
 			}
 			break;
