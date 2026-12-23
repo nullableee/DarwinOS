@@ -5,6 +5,7 @@
  */
 
 #include <sys/param.h>
+#include <sys/buf.h>
 #include <sys/systm.h>
 #include <sys/kernel.h>
 #include <sys/malloc.h>
@@ -58,9 +59,11 @@ extern void delay(int usec);
 
 #define VIRTIO_PCI_VENDOR 0x1AF4
 #define VIRTIO_PCI_DEVICE_GPU 0x1050
+#define VIRTIO_PCI_DEVICE_INPUT 0x1052
 
 #define VIRTIO_PCI_CAP_COMMON_CFG 1
 #define VIRTIO_PCI_CAP_NOTIFY_CFG 2
+#define VIRTIO_PCI_CAP_DEVICE_CFG 4
 #define VIRTIO_STATUS_ACKNOWLEDGE 1
 #define VIRTIO_STATUS_DRIVER      2
 #define VIRTIO_STATUS_DRIVER_OK   4
@@ -438,19 +441,19 @@ ps2_mouse_handle_byte(uint8_t b)
 }
 
 static uint64_t
-virtio_gpu_read_bar(uint8_t bus, uint8_t slot, unsigned bar)
+virtio_pci_read_bar(uint8_t bus, uint8_t slot, uint8_t func, unsigned bar)
 {
 	if (bar >= 6) {
 		return 0;
 	}
 
-	uint32_t lo = pci_read32(bus, slot, 0, 0x10 + bar * 4);
+	uint32_t lo = pci_read32(bus, slot, func, 0x10 + bar * 4);
 	unsigned type = lo & 0x07;
 	if (type == 0) {
 		return lo & ~0x0fU;
 	}
 	if (type == 4 && bar < 5) {
-		uint32_t hi = pci_read32(bus, slot, 0, 0x14 + bar * 4);
+		uint32_t hi = pci_read32(bus, slot, func, 0x14 + bar * 4);
 		return ((uint64_t)hi << 32) | (lo & ~0x0fU);
 	}
 	return 0;
@@ -467,6 +470,229 @@ virtio_gpu_reset(volatile struct virtio_pci_common_cfg *common)
 		delay(50);
 	}
 	return FALSE;
+}
+
+/* Independent modern VirtIO input transport. This polling driver consumes only a
+ * tablet with ABS_X and ABS_Y; a VirtIO keyboard or relative mouse has the same
+ * PCI ID and must not be reset or claimed. PS/2 remains the keyboard transport. */
+enum {
+	VI_EV_SYN = 0, VI_EV_KEY = 1, VI_EV_ABS = 3, VI_SYN_REPORT = 0,
+	VI_BTN_LEFT = 0x110, VI_BTN_RIGHT = 0x111, VI_BTN_MIDDLE = 0x112,
+	VI_CFG_EV_BITS = 0x11, VI_CFG_ABS_INFO = 0x12,
+	VI_QUEUE_MAX = 64, VI_EVENT_OFFSET = VIRTIO_GPU_REQ_OFFSET,
+};
+struct vi_event { uint16_t type, code; int32_t value; };
+/* QEMU advertises the config header plus its largest implemented data item,
+ * not necessarily the ABI's theoretical 128-byte union. Map/access only this prefix. */
+struct vi_config {
+	uint8_t select, subsel, size, reserved[5];
+	union { uint8_t mask[1]; struct { int32_t min, max, fuzz, flat, res; } axis; } u;
+};
+_Static_assert(sizeof(struct vi_config) == 28, "input config prefix through ABS_INFO");
+_Static_assert(sizeof(struct vi_event) == 8, "virtio input wire event");
+_Static_assert(VI_EVENT_OFFSET + VI_QUEUE_MAX * sizeof(struct vi_event) <= PAGE_SIZE, "tablet DMA page");
+
+static struct {
+	struct virtio_gpu_queue q;
+	volatile struct virtio_pci_common_cfg *common;
+	uint16_t consumed;
+	int32_t min[2], max[2];
+	uint32_t pos[2], pending[2], buttons, pending_buttons;
+} g_tablet;
+static unsigned g_mouse_poll_busy;
+
+static vm_offset_t
+vi_map(uint64_t phys, size_t bytes)
+{
+	vm_offset_t base = io_map_spec(trunc_page(phys), round_page((phys & PAGE_MASK) + bytes), VM_WIMG_IO);
+	return base ? base + (phys & PAGE_MASK) : 0;
+}
+
+static boolean_t
+vi_axis(volatile struct vi_config *cfg, volatile struct virtio_pci_common_cfg *common,
+    unsigned axis, int32_t *lo, int32_t *hi)
+{
+	for (unsigned try = 0; try < 4; try++) {
+		cfg->select = VI_CFG_ABS_INFO;
+		cfg->subsel = (uint8_t)axis;
+		uint8_t gen = common->config_generation;
+		if (cfg->size < sizeof(cfg->u.axis)) return FALSE;
+		int32_t a = cfg->u.axis.min, b = cfg->u.axis.max;
+		if (gen != common->config_generation) continue;
+		if (b <= a || (int64_t)b - a > INT32_MAX) return FALSE;
+		*lo = a; *hi = b;
+		return TRUE;
+	}
+	return FALSE;
+}
+
+static boolean_t
+vi_probe(uint8_t bus, uint8_t slot, uint8_t fn)
+{
+	uint64_t phys[5] = {};
+	uint32_t notify_len = 0, multiplier = 0;
+	uint8_t cap = pci_read32(bus, slot, fn, 0x34) & 0xff;
+	for (unsigned n = 0; cap >= 0x40 && !(cap & 3) && n < 48; n++) {
+		uint32_t h = pci_read32(bus, slot, fn, cap);
+		uint8_t size = h >> 16, kind = h >> 24;
+		if ((h & 255) == 9 && cap + size <= 256 && size >= 16 &&
+		    (kind == VIRTIO_PCI_CAP_COMMON_CFG || kind == VIRTIO_PCI_CAP_NOTIFY_CFG || kind == VIRTIO_PCI_CAP_DEVICE_CFG)) {
+			unsigned bar = pci_read32(bus, slot, fn, cap + 4) & 255;
+			uint32_t off = pci_read32(bus, slot, fn, cap + 8), len = pci_read32(bus, slot, fn, cap + 12);
+			uint64_t base = virtio_pci_read_bar(bus, slot, fn, bar);
+			if (!phys[kind] && base && base <= UINT64_MAX - off - len && !(off & 3)) {
+				if (kind == VIRTIO_PCI_CAP_COMMON_CFG && len >= sizeof(struct virtio_pci_common_cfg))
+					phys[kind] = base + off;
+				else if (kind == VIRTIO_PCI_CAP_DEVICE_CFG && len >= sizeof(struct vi_config))
+					phys[kind] = base + off;
+				else if (kind == VIRTIO_PCI_CAP_NOTIFY_CFG && size >= 20 && len >= sizeof(uint16_t)) {
+					phys[kind] = base + off;
+					notify_len = len;
+					multiplier = pci_read32(bus, slot, fn, cap + 16);
+				}
+			}
+		}
+		cap = (h >> 8) & 255;
+	}
+	if (!phys[1] || !phys[2] || !phys[4]) return FALSE;
+	uint32_t command = pci_read32(bus, slot, fn, 4) & 0xffff;
+	pci_write32(bus, slot, fn, 4, command | 2); /* MMIO for identification. */
+	volatile struct vi_config *cfg = (volatile struct vi_config *)vi_map(phys[4], sizeof(*cfg));
+	if (!cfg) return FALSE;
+	cfg->select = VI_CFG_EV_BITS; cfg->subsel = VI_EV_ABS;
+	if (!cfg->size || (cfg->u.mask[0] & 3) != 3) return FALSE;
+
+	volatile struct virtio_pci_common_cfg *common =
+	    (volatile struct virtio_pci_common_cfg *)vi_map(phys[1], sizeof(*common));
+	if (!common || !virtio_gpu_reset(common)) return FALSE;
+	/* Poll this device only: enable bus mastering and mask its legacy INTx. */
+	pci_write32(bus, slot, fn, 4, command | 0x406);
+	vm_offset_t page = 0;
+	common->device_status = VIRTIO_STATUS_ACKNOWLEDGE;
+	common->device_status |= VIRTIO_STATUS_DRIVER;
+	common->device_feature_select = 1;
+	if (!(common->device_feature & VIRTIO_F_VERSION_1_HI)) goto fail;
+	common->driver_feature_select = 0; common->driver_feature = 0;
+	common->driver_feature_select = 1; common->driver_feature = VIRTIO_F_VERSION_1_HI;
+	common->device_status |= VIRTIO_STATUS_FEATURES_OK;
+	if (!(common->device_status & VIRTIO_STATUS_FEATURES_OK) ||
+	    !vi_axis(cfg, common, 0, &g_tablet.min[0], &g_tablet.max[0]) ||
+	    !vi_axis(cfg, common, 1, &g_tablet.min[1], &g_tablet.max[1])) goto fail;
+
+	common->queue_select = 0; /* eventq, device writes one event per descriptor */
+	uint16_t size = common->queue_size;
+	if (!common->num_queues || size < 4 || (size & (size - 1)) || common->queue_enable) goto fail;
+	if (size > VI_QUEUE_MAX) size = VI_QUEUE_MAX;
+	uint64_t noff = (uint64_t)common->queue_notify_off * multiplier;
+	if ((noff & 1) || noff > notify_len - sizeof(uint16_t)) goto fail;
+	volatile uint16_t *notify = (volatile uint16_t *)vi_map(phys[2] + noff, sizeof(*notify));
+	if (!notify || kmem_alloc_contig(kernel_map, &page, PAGE_SIZE, 0, 0, 0, 0,
+	    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) goto fail;
+	bzero((void *)page, PAGE_SIZE);
+	uint64_t pa = kvtophys(page);
+	struct vring_desc *desc = (struct vring_desc *)(page + VIRTIO_GPU_DESC_OFFSET);
+	struct vring_avail *avail = (struct vring_avail *)(page + VIRTIO_GPU_AVAIL_OFFSET);
+	avail->flags = VRING_AVAIL_F_NO_INTERRUPT;
+	for (uint16_t i = 0; i < size; i++) {
+		desc[i].addr = pa + VI_EVENT_OFFSET + i * sizeof(struct vi_event);
+		desc[i].len = sizeof(struct vi_event);
+		desc[i].flags = VRING_DESC_F_WRITE;
+		avail->ring[i] = i;
+	}
+	__sync_synchronize();
+	avail->idx = size;
+	common->queue_size = size;
+	uint64_t da = pa + VIRTIO_GPU_DESC_OFFSET, aa = pa + VIRTIO_GPU_AVAIL_OFFSET, ua = pa + VIRTIO_GPU_USED_OFFSET;
+	common->queue_desc_lo = (uint32_t)da; common->queue_desc_hi = (uint32_t)(da >> 32);
+	common->queue_avail_lo = (uint32_t)aa; common->queue_avail_hi = (uint32_t)(aa >> 32);
+	common->queue_used_lo = (uint32_t)ua; common->queue_used_hi = (uint32_t)(ua >> 32);
+	__sync_synchronize();
+	common->queue_enable = 1;
+	common->device_status |= VIRTIO_STATUS_DRIVER_OK;
+	if (!(common->device_status & VIRTIO_STATUS_DRIVER_OK)) goto fail;
+	g_tablet.q = (struct virtio_gpu_queue){page, pa, size, notify};
+	for (unsigned i = 0; i < 2; i++)
+		g_tablet.pos[i] = g_tablet.pending[i] = (uint32_t)((int64_t)g_tablet.max[i] - g_tablet.min[i] + 1) / 2;
+	g_tablet.common = common;
+	__sync_synchronize();
+	*notify = 0;
+	kprintf("VirtIO input: absolute tablet ready at PCI %02x:%02x.%u X=%d..%d Y=%d..%d queue=%u\n",
+	    bus, slot, fn, g_tablet.min[0], g_tablet.max[0], g_tablet.min[1], g_tablet.max[1], size);
+	return TRUE;
+
+fail:
+	common->device_status |= VIRTIO_STATUS_FAILED;
+	if (virtio_gpu_reset(common) && page) kmem_free(kernel_map, page, PAGE_SIZE);
+	kprintf("VirtIO input: tablet initialization failed; retaining PS/2 pointer\n");
+	return FALSE;
+}
+
+static void
+vi_init(void)
+{
+	for (uint8_t b = 0; b < 4; b++) for (uint8_t s = 0; s < 32; s++) {
+		uint32_t id = pci_read32(b, s, 0, 0);
+		if ((id & 0xffff) == 0xffff) continue;
+		unsigned functions = (pci_read32(b, s, 0, 0x0c) & (1U << 23)) ? 8 : 1;
+		for (uint8_t f = 0; f < functions; f++) {
+			if (f) id = pci_read32(b, s, f, 0);
+			if (id == ((uint32_t)VIRTIO_PCI_DEVICE_INPUT << 16 | VIRTIO_PCI_VENDOR) && vi_probe(b, s, f)) return;
+		}
+	}
+}
+
+/* SYN_REPORT commits complete coordinates/buttons. Coalesce motion, but return
+ * at each button edge: a press and release between two polls must not disappear. */
+static void
+vi_poll(boolean_t *moved)
+{
+	if (!g_tablet.common) return;
+	const struct virtio_gpu_queue *q = &g_tablet.q;
+	volatile struct vring_used *used = (volatile struct vring_used *)(q->page + VIRTIO_GPU_USED_OFFSET);
+	struct vring_avail *avail = (struct vring_avail *)(q->page + VIRTIO_GPU_AVAIL_OFFSET);
+	volatile struct vi_event *events = (volatile struct vi_event *)(q->page + VI_EVENT_OFFSET);
+	uint16_t end = used->idx, count = (uint16_t)(end - g_tablet.consumed), offered = avail->idx;
+	if ((g_tablet.common->device_status & (VIRTIO_STATUS_FAILED | 64 /* DEVICE_NEEDS_RESET */)) || count > q->size) goto failed;
+	if (!count) return;
+	__sync_synchronize(); /* Acquire device-published events before reading them. */
+	uint64_t retired = 0;
+	for (uint16_t n = 0; n < count; n++) {
+		uint16_t slot = g_tablet.consumed & (q->size - 1);
+		uint32_t id = used->ring[slot].id;
+		if (id >= q->size || used->ring[slot].len != sizeof(struct vi_event) ||
+		    (retired & (1ULL << id))) goto failed;
+		retired |= 1ULL << id;
+		uint16_t type = events[id].type, code = events[id].code;
+		int32_t value = events[id].value;
+		boolean_t edge = FALSE;
+		if (type == VI_EV_ABS && code < 2) {
+			int32_t v = MAX(g_tablet.min[code], MIN(value, g_tablet.max[code]));
+			g_tablet.pending[code] = (uint32_t)((int64_t)v - g_tablet.min[code]);
+		} else if (type == VI_EV_KEY && code >= VI_BTN_LEFT && code <= VI_BTN_MIDDLE) {
+			uint32_t bit = 1U << (code - VI_BTN_LEFT);
+			if (value) g_tablet.pending_buttons |= bit; else g_tablet.pending_buttons &= ~bit;
+		} else if (type == VI_EV_SYN && code == VI_SYN_REPORT) {
+			edge = g_tablet.buttons != g_tablet.pending_buttons;
+			if (edge || g_tablet.pos[0] != g_tablet.pending[0] || g_tablet.pos[1] != g_tablet.pending[1]) *moved = TRUE;
+			g_tablet.pos[0] = g_tablet.pending[0];
+			g_tablet.pos[1] = g_tablet.pending[1];
+			g_tablet.buttons = g_tablet.pending_buttons;
+		}
+		g_tablet.consumed++;
+		avail->ring[offered++ & (q->size - 1)] = (uint16_t)id;
+		if (edge) break;
+	}
+	__sync_synchronize();
+	avail->idx = offered;
+	__sync_synchronize();
+	*q->notify = 0;
+	return;
+
+failed:
+	/* No more accesses to this ring. Keep its page pinned if DMA cannot be stopped. */
+	if (virtio_gpu_reset(g_tablet.common)) kmem_free(kernel_map, q->page, PAGE_SIZE);
+	g_tablet.common = NULL;
+	kprintf("VirtIO input: invalid event queue; using PS/2 pointer\n");
 }
 
 static boolean_t
@@ -959,6 +1185,7 @@ io_accelerator_init(void)
 	uint8_t bus = 0, slot = 0;
 	boolean_t found = FALSE;
 
+	vi_init(); /* Input works even when no VirtIO GPU is present. */
 	kprintf("IOAccelerator: probing PCI for VirtIO-GPU\n");
 	for (uint8_t b = 0; b < 4 && !found; b++) {
 		for (uint8_t s = 0; s < 32; s++) {
@@ -995,7 +1222,7 @@ io_accelerator_init(void)
 			unsigned bar = pci_read32(bus, slot, 0, cap + 4) & 0xff;
 			uint32_t offset = pci_read32(bus, slot, 0, cap + 8);
 			uint32_t length = pci_read32(bus, slot, 0, cap + 12);
-			uint64_t base = virtio_gpu_read_bar(bus, slot, bar);
+			uint64_t base = virtio_pci_read_bar(bus, slot, 0, bar);
 			if (base && base <= UINT64_MAX - offset - length) {
 				if (kind == VIRTIO_PCI_CAP_COMMON_CFG && !common_phys &&
 				    length >= sizeof(struct virtio_pci_common_cfg) && !(offset & 3)) {
@@ -1678,6 +1905,12 @@ fb_present(struct proc *p, struct fb_present_args *uap, int32_t *retval)
 
 	/* Command 4: IOAccelGetMousePosition / PS/2 Cursor Query (Zero Latency) */
 	if (width == 4 && height == 4) {
+		/* Size is a byte capacity here, not the packed raster stride/y-offset.
+		 * Older WindowServer requests only the four pointer fields. */
+		if (uap->stride < 16) return EINVAL;
+		size_t state_bytes = uap->stride >= 48 ? 48 : (uap->stride >= 40 ? 40 : 16);
+		if (!src || src > UINT64_MAX - PAGE_MASK - state_bytes || !useracc(src, state_bytes, B_WRITE)) return EFAULT;
+		if (__atomic_exchange_n(&g_mouse_poll_busy, 1, __ATOMIC_ACQUIRE)) return EBUSY;
 		int loops = 1000;
 		while (--loops > 0) {
 			uint8_t status = inb(0x64);
@@ -1701,22 +1934,41 @@ fb_present(struct proc *p, struct fb_present_args *uap, int32_t *retval)
 			int key_scancode;
 			int key_count;
 			uint8_t key_buf[16];
-		} mstate;
-
-		mstate.mouse_x = g_mouse_x;
-		mstate.mouse_y = g_mouse_y;
-		mstate.buttons = g_mouse_buttons;
-		mstate.has_moved = g_mouse_has_moved;
-		g_mouse_has_moved = 0;
-		int kcnt = 0;
-		while (g_ps2_kbd_head != g_ps2_kbd_tail && kcnt < 16) {
-			mstate.key_buf[kcnt++] = g_ps2_kbd_queue[g_ps2_kbd_tail];
-			g_ps2_kbd_tail = (g_ps2_kbd_tail + 1) % 128;
+			uint32_t max_x, max_y;
+		} mstate = {};
+		_Static_assert(sizeof(mstate) == 48 && __builtin_offsetof(typeof(mstate), max_x) == 40 &&
+		    __builtin_offsetof(typeof(mstate), key_scancode) == 16, "mouse query ABI");
+		boolean_t moved = FALSE, extended = state_bytes == sizeof(mstate);
+		vi_poll(&moved);
+		if (g_tablet.common) {
+			mstate.max_x = (uint32_t)((int64_t)g_tablet.max[0] - g_tablet.min[0]);
+			mstate.max_y = (uint32_t)((int64_t)g_tablet.max[1] - g_tablet.min[1]);
+			/* Legacy clients know only 1280x800. Round endpoints exactly. */
+			mstate.mouse_x = extended ? g_tablet.pos[0] :
+			    ((uint64_t)g_tablet.pos[0] * 1279 + mstate.max_x / 2) / mstate.max_x;
+			mstate.mouse_y = extended ? g_tablet.pos[1] :
+			    ((uint64_t)g_tablet.pos[1] * 799 + mstate.max_y / 2) / mstate.max_y;
+			mstate.buttons = g_tablet.buttons;
+			mstate.has_moved = moved;
+		} else {
+			mstate.max_x = 1279; mstate.max_y = 799;
+			mstate.mouse_x = g_mouse_x; mstate.mouse_y = g_mouse_y;
+			mstate.buttons = g_mouse_buttons; mstate.has_moved = g_mouse_has_moved;
+		}
+		int kcnt = 0, tail = g_ps2_kbd_tail;
+		while (state_bytes >= 40 && g_ps2_kbd_head != tail && kcnt < 16) {
+			mstate.key_buf[kcnt++] = g_ps2_kbd_queue[tail];
+			tail = (tail + 1) % 128;
 		}
 		mstate.key_count = kcnt;
 		mstate.key_scancode = kcnt > 0 ? (int)mstate.key_buf[0] : 0;
 
-		error = copyout(&mstate, src, sizeof(mstate));
+		error = copyout(&mstate, src, state_bytes);
+		if (!error) {
+			g_mouse_has_moved = 0;
+			if (kcnt) g_ps2_kbd_tail = tail;
+		}
+		__atomic_store_n(&g_mouse_poll_busy, 0, __ATOMIC_RELEASE);
 		*retval = 0;
 		return error;
 	}

@@ -217,6 +217,12 @@ if [[ ${DARWINOS_VIRGL_TEST:-0} == 1 || ${DARWINOS_VIRGL_SKYLIGHT:-0} == 1 ]]; t
 elif [[ ${DARWINOS_VIRTIO_GPU:-0} == 1 || ${DARWINOS_VIRTIO_SCANOUT:-0} == 1 || ${DARWINOS_VIRTIO_SKYLIGHT:-0} == 1 ]]; then
     gpu_probe=(-device virtio-gpu-pci,id=darwinos-virtio-gpu)
 fi
+# Opt in at launch (run or run-target), independently of the scanout mode.
+# Keep the built-in PS/2 devices available for the keyboard and mouse fallback.
+tablet=()
+if [[ ${DARWINOS_VIRTIO_TABLET:-0} == 1 ]]; then
+    tablet=(-device virtio-tablet-pci,id=darwinos-tablet,disable-legacy=on)
+fi
 # Opt-in local VNC showing the VirGL scanout. EGL headless keeps the GL
 # context independent of GTK/XWayland, which can fail to create a surface.
 vnc=()
@@ -231,7 +237,7 @@ if [[ -n ${QEMU_VNC_DISPLAY:-} ]]; then
 fi
 umask 077
 exec qemu-system-x86_64 -machine q35 -cpu Penryn -accel "${QEMU_ACCEL:-tcg}" -m 4096 \
-    -vga none -device "$vga" "${gpu_probe[@]}" \
+    -vga none -device "$vga" "${gpu_probe[@]}" "${tablet[@]}" \
     -drive "if=pflash,format=raw,readonly=on,file=$ovmf_code" \
     -drive "if=pflash,format=raw,file=$out/OVMF_VARS.fd" \
     "${boot_media[@]}" \

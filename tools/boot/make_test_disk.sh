@@ -42,6 +42,7 @@ mformat -i "$work/esp.fat" -F -v DARWIN_EFI ::
 if [[ -n $boot_dir ]]; then
     uuid=$(sfdisk --part-uuid "$work/disk.img" 2)
     guest_init=${DARWINOS_INIT:-/System/Library/CoreServices/WindowServer.app/Contents/MacOS/WindowServer}
+    # The virtio tablet is PCI-autodetected; select it when launching QEMU, not in this image.
     scanout_arg=
     if [[ ${DARWINOS_VIRGL_TEST:-0} == 1 ]]; then
         scanout_arg=' virgl_test=1'

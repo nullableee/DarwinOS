@@ -157,6 +157,7 @@ fb_map(void)
 
 static double   g_mouse_x = 640.0;   /* Cocoa coords: origin bottom-left */
 static double   g_mouse_y = 400.0;
+static int      g_mouse_tablet;       /* absolute axes: snap display and hit tests to nearest pixel */
 static int      g_mouse_buttons;
 static int      g_cursor_hidden;
 static int      g_ready;
@@ -587,8 +588,9 @@ composite_cursor(void)
     const uint32_t *src_px = c->frames[frame];
     if (!src_px) return;
 
-    int mx = (int)g_mouse_x;
-    int my = g_h - 1 - (int)g_mouse_y;
+    int mx = (int)(g_mouse_x + (g_mouse_tablet ? 0.5 : 0.0));
+    int my = g_mouse_tablet ? (int)((g_h - 1) - g_mouse_y + 0.5)
+                            : g_h - 1 - (int)g_mouse_y;
 
     int cx = mx - c->hot_x;
     int cy = my - c->hot_y;
@@ -2979,7 +2981,21 @@ struct ws2_mouse_state {
     int key_scancode;
     int key_count;
     uint8_t key_buf[16];
+    uint32_t max_x, max_y; /* Inclusive maxima; absent in the original 40-byte payload. */
 };
+_Static_assert(__builtin_offsetof(struct ws2_mouse_state, max_x) == 40 &&
+               sizeof(struct ws2_mouse_state) == 48, "selector 4 mouse-state ABI");
+
+static double
+mouse_screen_axis(int raw, uint32_t maximum, int extent, int tablet)
+{
+    if (raw <= 0 || extent <= 1) return 0.0;
+    if ((uint32_t)raw >= maximum) return (double)(extent - 1);
+    /* QEMU VNC normalizes pixels by the full extent. Legacy PS/2 points,
+     * in contrast, map their last coordinate to the last display pixel. */
+    double scaled = (double)raw * (tablet ? extent : extent - 1) / maximum;
+    return scaled < extent - 1 ? scaled : (double)(extent - 1);
+}
 
 static void
 send_event(WSWindow *win, struct mach_event *me)
@@ -2999,6 +3015,7 @@ poll_input(void)
     static int lastx = -1, lasty = -1, lastbuttons = 0;
     static int extended_key;
     static unsigned ctrl_keys, alt_keys;
+    static unsigned tablet_trace_seq;
     struct ws2_mouse_state ms;
     long kr;
     double px, py, dx, dy;
@@ -3016,11 +3033,29 @@ poll_input(void)
         return;
     }
 
-    /* The Recovery kernel reports PS/2 positions in a fixed 1280×800 space. */
-    px = (double)ms.mouse_x * (g_w - 1) / 1279.0;
-    py = g_h - (double)ms.mouse_y * (g_h - 1) / 799.0;  /* Cocoa y is bottom-up. */
-
+    /* Old kernels fill only the prefix. PS/2 uses a fixed 1280 x 800 grid. */
+    uint32_t max_x = ms.max_x ? ms.max_x : 1279u;
+    uint32_t max_y = ms.max_y ? ms.max_y : 799u;
+    int tablet = max_x != 1279u || max_y != 799u;
+    int source_changed = tablet != g_mouse_tablet;
+    g_mouse_tablet = tablet;
+    px = mouse_screen_axis(ms.mouse_x, max_x, g_w, tablet);
+    double screen_y = mouse_screen_axis(ms.mouse_y, max_y, g_h, tablet);
+    py = (double)(g_h - 1) - screen_y;
     buttons = ms.buttons;
+
+    /* Keep continuous screen-unit deltas; only rasterization and tablet targets
+     * need to undo the device's quantization to the nearest screen pixel. */
+    double hit_x = tablet ? (double)(int)(px + 0.5) : px;
+    if (tablet) screen_y = (double)(int)(screen_y + 0.5);
+    double hit_y = (double)(g_h - 1) - screen_y;
+    if (tablet && tablet_trace_seq < 64 &&
+        (source_changed || ms.mouse_x != lastx || ms.mouse_y != lasty || buttons != lastbuttons)) {
+        if (tablet_trace_seq == 0)
+            wslog("SkyLight tablet: max_x=%u max_y=%u screen=%dx%d", max_x, max_y, g_w, g_h);
+        wslog("SkyLight pointer: seq=%u source=absolute x=%d y=%d buttons=%d",
+              ++tablet_trace_seq, (int)hit_x, (int)screen_y, buttons);
+    }
 
     /* Process all hardware keyboard scancodes immediately at top of poll */
     if (ms.key_count > 0 || ms.key_scancode != 0) {
@@ -3083,7 +3118,17 @@ poll_input(void)
 
     dx = px - g_mouse_x;
     dy = py - g_mouse_y;
-    moved = (ms.mouse_x != lastx || ms.mouse_y != lasty || ms.has_moved);
+    double resize_dx = dx, resize_dy = dy;
+    if (tablet) {
+        /* Subtract displayed endpoints: truncating each absolute report's
+         * fractional delta would lose pixels during a sequence of small moves. */
+        int old_x = (int)(g_mouse_x + (source_changed ? 0.0 : 0.5));
+        int old_screen_y = source_changed ? g_h - 1 - (int)g_mouse_y
+                                          : (int)((g_h - 1) - g_mouse_y + 0.5);
+        resize_dx = hit_x - old_x;
+        resize_dy = old_screen_y - screen_y;
+    }
+    moved = (ms.mouse_x != lastx || ms.mouse_y != lasty || ms.has_moved || source_changed);
 
     if (moved) {
         static int movelog;
@@ -3095,20 +3140,22 @@ poll_input(void)
         }
     }
 
-    if (ms.mouse_x != lastx || ms.mouse_y != lasty)
+    if (ms.mouse_x != lastx || ms.mouse_y != lasty || source_changed)
         g_cursor_moved = 1;
 
     g_mouse_x = px;
     g_mouse_y = py;
 
     pthread_mutex_lock(&g_lock);
+    px = hit_x;
+    py = hit_y;
     under = win_at(px, py);
 
     if ((buttons & 1) && !(lastbuttons & 1)) {
         /* left down */
         if (g_show_terminal) {
             double win_body_x = px - (g_term_x + (double)TERM_PAD);
-            double win_body_y = ((double)g_h - py) - (g_term_y + (double)TERM_PAD);
+            double win_body_y = screen_y - (g_term_y + (double)TERM_PAD);
 
             /* Traffic Lights */
             if (win_body_y >= 4.0 && win_body_y <= 24.0) {
@@ -3215,7 +3262,7 @@ poll_input(void)
         
         if (g_show_disk_utility) {
             double dux = px - g_disk_utility_x;
-            double duy = ((double)g_h - py) - g_disk_utility_y;
+            double duy = screen_y - g_disk_utility_y;
 
             /* Resizing Edge & Corner Hit-Testing */
             int near_right = (dux >= (double)g_disk_utility_w - 10.0 && dux <= (double)g_disk_utility_w + 10.0);
@@ -3300,7 +3347,7 @@ poll_input(void)
 
         if (g_show_recovery) {
             double rx = px - g_recovery_x;
-            double ry = ((double)g_h - py) - g_recovery_y;
+            double ry = screen_y - g_recovery_y;
             if (rx >= 0.0 && rx < (double)RECOVERY_UI_W &&
                 ry >= 0.0 && ry < (double)RECOVERY_UI_H) {
                 g_term_focused = 0;
@@ -3349,7 +3396,7 @@ poll_input(void)
         /* Installer Window Click Handling */
         if (g_show_installer) {
             double ix = px - g_installer_x;
-            double iy = ((double)g_h - py) - g_installer_y;
+            double iy = screen_y - g_installer_y;
             if (ix >= 0.0 && ix < (double)INSTALLER_W && iy >= 0.0 && iy < (double)INSTALLER_H) {
                 /* Red traffic light close */
                 if (ix >= 12.0 && ix <= 24.0 && iy >= 12.0 && iy <= 24.0) {
@@ -3413,7 +3460,7 @@ poll_input(void)
 
         /* Desktop Mode: Desktop Drive Icon and Dock Clicks */
         if (g_desktop_mode) {
-            double top_y = (double)g_h - py;
+            double top_y = screen_y;
             /* Desktop Hard Drive Icon (top-right) */
             if (px >= (double)(g_w - 90) && px <= (double)(g_w - 26) &&
                 top_y >= 44.0 && top_y <= 104.0) {
@@ -3460,7 +3507,7 @@ poll_input(void)
 
         if (g_show_about) {
             double win_body_x = px - g_about_x;
-            double win_body_y = ((double)g_h - py) - g_about_y;
+            double win_body_y = screen_y - g_about_y;
             int inside_body = (win_body_x >= 0 && win_body_x < (double)ABOUT_WINDOW_W &&
                                win_body_y >= 0 && win_body_y < (double)ABOUT_WINDOW_H);
 
@@ -3533,7 +3580,7 @@ poll_input(void)
                 if (drop_x + drop_w > (float)g_w - 8.0f) drop_x = (float)g_w - drop_w - 8.0f;
 
                 double mx = px - drop_x;
-                double my = ((double)g_h - py) - drop_y;
+                double my = screen_y - drop_y;
                 int act_id = ACT_NONE;
 
                 if (mx >= 0 && mx < drop_w && my >= 0 && my < drop_h) {
@@ -3615,7 +3662,7 @@ if (under && under->surface) {
             g_term_focused = 0;
             g_dirty = 1;
             int win_x = (int)(px - under->x);
-            int win_y = (int)((under->y + under->h) - py);
+            int win_y = (int)((under->y + under->h - 1.0) - py);
             if (win_x >= 0 && win_x < RECOVERY_UI_W && win_y >= 0 && win_y < RECOVERY_UI_H) {
                 int clicked_row = -1;
                 if (win_y >= 16 && win_y < 90) clicked_row = 0;
@@ -3702,21 +3749,21 @@ if (under && under->surface) {
     }
 
     /* Disk Utility Resizing */
-    if (g_show_disk_utility && g_disk_utility_resize_mode != TERM_RESIZE_NONE && (dx != 0 || dy != 0)) {
+    if (g_show_disk_utility && g_disk_utility_resize_mode != TERM_RESIZE_NONE && (resize_dx != 0 || resize_dy != 0)) {
         if (g_disk_utility_resize_mode == TERM_RESIZE_RIGHT) {
-            g_disk_utility_w += (int)dx;
+            g_disk_utility_w += (int)resize_dx;
         } else if (g_disk_utility_resize_mode == TERM_RESIZE_BOTTOM) {
-            g_disk_utility_h -= (int)dy;
+            g_disk_utility_h -= (int)resize_dy;
         } else if (g_disk_utility_resize_mode == TERM_RESIZE_BOTTOM_RIGHT) {
-            g_disk_utility_w += (int)dx;
-            g_disk_utility_h -= (int)dy;
+            g_disk_utility_w += (int)resize_dx;
+            g_disk_utility_h -= (int)resize_dy;
         } else if (g_disk_utility_resize_mode == TERM_RESIZE_LEFT) {
-            g_disk_utility_x += dx;
-            g_disk_utility_w -= (int)dx;
+            g_disk_utility_x += resize_dx;
+            g_disk_utility_w -= (int)resize_dx;
         } else if (g_disk_utility_resize_mode == TERM_RESIZE_BOTTOM_LEFT) {
-            g_disk_utility_x += dx;
-            g_disk_utility_w -= (int)dx;
-            g_disk_utility_h -= (int)dy;
+            g_disk_utility_x += resize_dx;
+            g_disk_utility_w -= (int)resize_dx;
+            g_disk_utility_h -= (int)resize_dy;
         }
 
         if (g_disk_utility_w < 780) g_disk_utility_w = 780;
@@ -3756,21 +3803,21 @@ if (under && under->surface) {
     }
 
     /* Terminal Resizing (ONLY Terminal window expands/stretches) */
-    if (g_show_terminal && g_term_resize_mode != TERM_RESIZE_NONE && (dx != 0 || dy != 0)) {
+    if (g_show_terminal && g_term_resize_mode != TERM_RESIZE_NONE && (resize_dx != 0 || resize_dy != 0)) {
         if (g_term_resize_mode == TERM_RESIZE_RIGHT) {
-            g_term_body_w += (int)dx;
+            g_term_body_w += (int)resize_dx;
         } else if (g_term_resize_mode == TERM_RESIZE_BOTTOM) {
-            g_term_body_h -= (int)dy;
+            g_term_body_h -= (int)resize_dy;
         } else if (g_term_resize_mode == TERM_RESIZE_BOTTOM_RIGHT) {
-            g_term_body_w += (int)dx;
-            g_term_body_h -= (int)dy;
+            g_term_body_w += (int)resize_dx;
+            g_term_body_h -= (int)resize_dy;
         } else if (g_term_resize_mode == TERM_RESIZE_LEFT) {
-            g_term_x += dx;
-            g_term_body_w -= (int)dx;
+            g_term_x += resize_dx;
+            g_term_body_w -= (int)resize_dx;
         } else if (g_term_resize_mode == TERM_RESIZE_BOTTOM_LEFT) {
-            g_term_x += dx;
-            g_term_body_w -= (int)dx;
-            g_term_body_h -= (int)dy;
+            g_term_x += resize_dx;
+            g_term_body_w -= (int)resize_dx;
+            g_term_body_h -= (int)resize_dy;
         }
 
         if (g_term_body_w < 380) g_term_body_w = 380;
@@ -3785,7 +3832,7 @@ if (under && under->surface) {
     /* Dynamic Cursor Update on Hover over Disk Utility Window */
     if (g_show_disk_utility) {
         double dux = px - g_disk_utility_x;
-        double duy = ((double)g_h - py) - g_disk_utility_y;
+        double duy = screen_y - g_disk_utility_y;
         if (dux >= -8.0 && dux <= (double)g_disk_utility_w + 10.0 &&
             duy >= -8.0 && duy <= (double)g_disk_utility_h + 10.0) {
             int near_r = (dux >= (double)g_disk_utility_w - 8.0);
@@ -3810,7 +3857,7 @@ if (under && under->surface) {
     /* Dynamic Cursor Update on Hover over Terminal Window */
     if (g_show_terminal) {
         double win_body_x = px - (g_term_x + (double)TERM_PAD);
-        double win_body_y = ((double)g_h - py) - (g_term_y + (double)TERM_PAD);
+        double win_body_y = screen_y - (g_term_y + (double)TERM_PAD);
         if (win_body_x >= -8.0 && win_body_x <= g_term_body_w + 12.0 &&
             win_body_y >= -8.0 && win_body_y <= g_term_body_h + 12.0) {
             int near_r = (win_body_x >= g_term_body_w - 8.0);
@@ -3899,7 +3946,7 @@ if (under && under->surface) {
         }
 
         double mx = px - drop_x;
-        double my = ((double)g_h - py) - drop_y;
+        double my = screen_y - drop_y;
         int new_hover = -1;
         if (mx >= 5 && mx < drop_w - 5 && my >= 4 && my < drop_h - 4) {
             if (g_active_menu == 10) {
@@ -3961,7 +4008,7 @@ if (under && under->surface) {
         /* left up */
         if (under && under->surface) {
             int win_x = (int)(px - under->x);
-            int win_y = (int)((under->y + under->h) - py);
+            int win_y = (int)((under->y + under->h - 1.0) - py);
             if (win_x >= 324 && win_x <= 408 && win_y >= 328 && win_y <= 360) {
                 memcpy(under->surface, g_recovery_states[g_recovery_selected_row], (size_t)RECOVERY_UI_W * (size_t)RECOVERY_UI_H * 4);
                 under->mtl_tex = NULL;
