@@ -326,6 +326,9 @@ static struct {
 	int32_t last_x, last_y;
 	unsigned busy, frames;
 	boolean_t last_cursor, readback, failed;
+	boolean_t direct_enabled, last_direct, direct_reported, retained_reported;
+	uint64_t last_direct_base;
+	unsigned direct_test_fail_after, direct_test_successes;
 } g_virgl_fb;
 
 extern vm_offset_t io_map_spec(vm_map_offset_t phys_addr, vm_size_t size, unsigned int flags);
@@ -1141,9 +1144,14 @@ virgl_live_init(const struct virtio_gpu_queue *queue, unsigned scanout,
 	}
 	g_virgl_fb.width = fb.width;
 	g_virgl_fb.height = fb.height;
-	int readback = 0;
+	int readback = 0, direct = 0, fail_after = 0;
 	PE_parse_boot_argn("virgl_readback", &readback, sizeof(readback));
+	PE_parse_boot_argn("virgl_direct", &direct, sizeof(direct));
 	g_virgl_fb.readback = readback != 0;
+	g_virgl_fb.direct_enabled = direct == 1;
+	if (direct == 1 && PE_parse_boot_argn("virgl_direct_test_fail_after", &fail_after, sizeof(fail_after)) && fail_after > 0) {
+		g_virgl_fb.direct_test_fail_after = (unsigned)fail_after;
+	}
 	vm_size_t surface_bytes = round_page((vm_size_t)fb.width * fb.height * sizeof(uint32_t));
 	vm_size_t cursor_bytes = round_page(VIRGL_CURSOR_TEXTURE_EDGE * VIRGL_CURSOR_TEXTURE_EDGE * sizeof(uint32_t));
 	if (kmem_alloc_contig(kernel_map, &g_virgl_fb.base, surface_bytes, 0, 0, 0, 0,
@@ -1579,20 +1587,25 @@ virgl_window_init(const struct virtio_gpu_queue *queue)
 }
 
 static int
-virgl_live_present(struct proc *p, user_addr_t src, boolean_t extended)
+virgl_live_present(struct proc *p, user_addr_t src, unsigned selector)
 {
 	if (proc_pid(p) != 1) {
 		return EPERM;
 	}
-	if (!g_virgl_fb.common) {
+	boolean_t direct = selector == DARWINOS_FB_VIRGL_DIRECT_PRESENT;
+	if (!g_virgl_fb.common || (direct && !__atomic_load_n(&g_virgl_fb.direct_enabled, __ATOMIC_ACQUIRE))) {
 		return ENODEV;
 	}
-	struct darwinos_fb_window_layers v2 = {};
-	int error = copyin(src, &v2, extended ? sizeof(v2) : sizeof(v2.cursor_frame));
+	struct darwinos_fb_direct_layers packet = {};
+	const struct darwinos_fb_window_layers *v2 = &packet.window_frame;
+	size_t bytes = direct ? sizeof(packet) : selector == DARWINOS_FB_VIRGL_WINDOW_PRESENT ?
+	    sizeof(*v2) : sizeof(v2->cursor_frame);
+	int error = copyin(src, &packet, bytes);
 	if (error) {
 		return error;
 	}
-	const struct darwinos_fb_layers *layers = &v2.cursor_frame;
+	if (packet.reserved || (packet.flags & ~DARWINOS_FB_DIRECT_BASE_UNCHANGED)) return EINVAL;
+	const struct darwinos_fb_layers *layers = &v2->cursor_frame;
 	const struct darwinos_fb_region *frame = &layers->frame;
 	uint32_t width = g_virgl_fb.width, height = g_virgl_fb.height;
 	uint32_t pitch = width * sizeof(uint32_t);
@@ -1607,22 +1620,22 @@ virgl_live_present(struct proc *p, user_addr_t src, boolean_t extended)
 	uint32_t cw = layers->cursor_width, ch = layers->cursor_height;
 	const size_t cursor_row = DARWINOS_FB_CURSOR_EDGE * sizeof(uint32_t);
 	const size_t cursor_limit = DARWINOS_FB_CURSOR_EDGE * cursor_row;
-	if (cursor && (!layers->underlay || layers->underlay > UINT64_MAX - cursor_limit ||
+	if (cursor && ((!direct && (!layers->underlay || layers->underlay > UINT64_MAX - cursor_limit)) ||
 	    layers->cursor > UINT64_MAX - cursor_limit || !cw || cw > DARWINOS_FB_CURSOR_EDGE ||
 	    !ch || ch > DARWINOS_FB_CURSOR_EDGE || cx <= -(int32_t)cw || cy <= -(int32_t)ch ||
 	    cx >= (int32_t)width || cy >= (int32_t)height)) {
 		return EINVAL;
 	}
-	boolean_t window = v2.window != 0;
+	boolean_t window = v2->window != 0;
 	struct virtio_gpu_rect win = {};
-	int32_t wx = v2.window_x, wy = v2.window_y;
-	uint32_t ww = v2.window_width, wh = v2.window_height;
+	int32_t wx = v2->window_x, wy = v2->window_y;
+	uint32_t ww = v2->window_width, wh = v2->window_height;
 	if (window) {
 		/* Reject off-screen or overflowing geometry before adding signed coordinates. */
 		if (!ww || ww > DARWINOS_FB_WINDOW_MAX_W || !wh || wh > DARWINOS_FB_WINDOW_MAX_H ||
 		    wx <= -(int32_t)ww || wy <= -(int32_t)wh || wx >= (int32_t)width || wy >= (int32_t)height ||
-		    !virgl_window_buffer(v2.window, v2.window_stride, ww, wh) ||
-		    !virgl_window_buffer(v2.window_underlay, v2.window_underlay_stride, ww, wh)) return EINVAL;
+		    !virgl_window_buffer(v2->window, v2->window_stride, ww, wh) ||
+		    (!direct && !virgl_window_buffer(v2->window_underlay, v2->window_underlay_stride, ww, wh))) return EINVAL;
 		win.x = (uint32_t)MAX(wx, 0);
 		win.y = (uint32_t)MAX(wy, 0);
 		win.width = (uint32_t)MIN(wx + (int32_t)ww, (int32_t)width) - win.x;
@@ -1635,33 +1648,55 @@ virgl_live_present(struct proc *p, user_addr_t src, boolean_t extended)
 		error = EIO;
 		goto done;
 	}
+	if (direct) {
+		if (!__atomic_load_n(&g_virgl_fb.direct_enabled, __ATOMIC_ACQUIRE)) {
+			error = ENODEV;
+			goto done;
+		}
+		/* Explicit recovery test only: refuse before touching any device state.
+		 * Leave last_direct set: the next mirror frame must replace the entire base. */
+		if (g_virgl_fb.direct_test_fail_after && g_virgl_fb.direct_test_successes >= g_virgl_fb.direct_test_fail_after) {
+			__atomic_store_n(&g_virgl_fb.direct_enabled, FALSE, __ATOMIC_RELEASE);
+			kprintf("IOAccelerator: SkyLight VirGL GPU-first injected test failure\n");
+			error = EIO;
+			goto done;
+		}
+	}
 
+	boolean_t upload_window = window && (!g_virgl_fb.last_window ||
+	    v2->window_generation != g_virgl_fb.texture_generation || v2->window != g_virgl_fb.texture_src ||
+	    ww != g_virgl_fb.texture_width || wh != g_virgl_fb.texture_height || v2->window_stride != g_virgl_fb.texture_stride);
+	boolean_t moved = window && (wx != g_virgl_fb.last_window_x || wy != g_virgl_fb.last_window_y);
+	/* Trust the clean-base hint only for a cursor update on the same successful
+	 * direct scene. On entry, mode changes, or any observable scene change,
+	 * take a complete base even if the caller submitted a tiny damage box. */
+	boolean_t retain_base = direct && (packet.flags & DARWINOS_FB_DIRECT_BASE_UNCHANGED) &&
+	    g_virgl_fb.frames && g_virgl_fb.last_direct && frame->framebuffer == g_virgl_fb.last_direct_base &&
+	    window == g_virgl_fb.last_window && !moved && !upload_window;
 	struct virtio_gpu_rect rect = { frame->x, frame->y, frame->width, frame->height };
-	if (!g_virgl_fb.frames) {
+	if (!g_virgl_fb.frames || direct != g_virgl_fb.last_direct || (direct && !retain_base)) {
 		rect = (struct virtio_gpu_rect){ .width = width, .height = height };
 	} else {
 		if (g_virgl_fb.last_cursor) virgl_cursor_damage(&rect, g_virgl_fb.last_x, g_virgl_fb.last_y, width, height);
 		if (cursor) virgl_cursor_damage(&rect, cx, cy, width, height);
 	}
-	boolean_t upload_window = window && (!g_virgl_fb.last_window ||
-	    v2.window_generation != g_virgl_fb.texture_generation || v2.window != g_virgl_fb.texture_src ||
-	    ww != g_virgl_fb.texture_width || wh != g_virgl_fb.texture_height || v2.window_stride != g_virgl_fb.texture_stride);
-	boolean_t moved = window && (wx != g_virgl_fb.last_window_x || wy != g_virgl_fb.last_window_y);
 	if (g_virgl_fb.last_window && (!window || moved || upload_window))
 		virgl_union_damage(&rect, g_virgl_fb.last_window_rect);
 	boolean_t draw_window = window && (upload_window || moved || virgl_damage_intersects(rect, win));
 	if (draw_window) virgl_union_damage(&rect, win); /* The full quad must never blend over its previous draw. */
-	size_t offset = (size_t)rect.y * pitch + rect.x * sizeof(uint32_t);
-	if (rect.width == width) {
-		error = copyin(frame->framebuffer + offset, (void *)(g_virgl_fb.base + offset), (size_t)rect.height * pitch);
-	} else {
-		for (uint32_t row = 0; row < rect.height && !error; row++, offset += pitch) {
-			error = copyin(frame->framebuffer + offset, (void *)(g_virgl_fb.base + offset), rect.width * sizeof(uint32_t));
+	if (!retain_base) {
+		size_t offset = (size_t)rect.y * pitch + rect.x * sizeof(uint32_t);
+		if (rect.width == width) {
+			error = copyin(frame->framebuffer + offset, (void *)(g_virgl_fb.base + offset), (size_t)rect.height * pitch);
+		} else {
+			for (uint32_t row = 0; row < rect.height && !error; row++, offset += pitch) {
+				error = copyin(frame->framebuffer + offset, (void *)(g_virgl_fb.base + offset), rect.width * sizeof(uint32_t));
+			}
 		}
+		if (error) goto done;
 	}
-	if (error) goto done;
 
-	if (cursor) {
+	if (cursor && !direct) {
 		int32_t left = MAX(cx, 0), top = MAX(cy, 0);
 		int32_t right = MIN(cx + (int32_t)cw, (int32_t)width);
 		int32_t bottom = MIN(cy + (int32_t)ch, (int32_t)height);
@@ -1672,6 +1707,8 @@ virgl_live_present(struct proc *p, user_addr_t src, boolean_t extended)
 			if (error) goto done;
 		}
 
+	}
+	if (cursor) {
 		uint32_t *sprite = (uint32_t *)g_virgl_fb.cursor;
 		bzero(sprite, VIRGL_CURSOR_TEXTURE_EDGE * VIRGL_CURSOR_TEXTURE_EDGE * sizeof(*sprite));
 		for (uint32_t y = 0; y < ch; y++) {
@@ -1685,13 +1722,14 @@ virgl_live_present(struct proc *p, user_addr_t src, boolean_t extended)
 		}
 	}
 
-	/* The cursor underlay includes the CPU Terminal. Uncompose that window second. */
+	/* Mirror frames include the CPU Terminal beneath the CPU cursor. Direct
+	 * frames are clean bases; neither underlay is accessed in that mode. */
 	const struct virtio_gpu_queue *queue = &g_virgl_fb.queue;
 	struct virtio_gpu_rect upload = {};
-	if (draw_window) {
+	if (draw_window && !direct) {
 		uint32_t local_x = (uint32_t)((int32_t)win.x - wx), local_y = (uint32_t)((int32_t)win.y - wy);
 		for (uint32_t row = 0; row < win.height; row++) {
-			error = copyin(v2.window_underlay + (uint64_t)(local_y + row) * v2.window_underlay_stride +
+			error = copyin(v2->window_underlay + (uint64_t)(local_y + row) * v2->window_underlay_stride +
 			        (size_t)local_x * sizeof(uint32_t),
 			    (void *)(g_virgl_fb.base + (size_t)(win.y + row) * pitch + win.x * sizeof(uint32_t)),
 			    win.width * sizeof(uint32_t));
@@ -1710,7 +1748,7 @@ virgl_live_present(struct proc *p, user_addr_t src, boolean_t extended)
 			uint32_t *dst = (uint32_t *)g_virgl_fb.window + (size_t)row * VIRGL_WINDOW_TEXTURE_W;
 			uint32_t copied = 0;
 			if (row < wh) {
-				error = copyin(v2.window + (uint64_t)row * v2.window_stride, dst, ww * sizeof(*dst));
+				error = copyin(v2->window + (uint64_t)row * v2->window_stride, dst, ww * sizeof(*dst));
 				if (error) goto done;
 				copied = ww;
 			}
@@ -1732,7 +1770,7 @@ virgl_live_present(struct proc *p, user_addr_t src, boolean_t extended)
 	};
 	if ((upload_window && !virgl_transfer(queue, VIRGL_LIVE_WINDOW, VIRTIO_GPU_CMD_TRANSFER_TO_HOST_3D,
 	        upload, VIRGL_WINDOW_TEXTURE_W, VIRGL_WINDOW_TEXTURE_H)) ||
-	    !virgl_transfer(queue, VIRGL_LIVE_BASE, VIRTIO_GPU_CMD_TRANSFER_TO_HOST_3D, rect, width, height) ||
+	    (!retain_base && !virgl_transfer(queue, VIRGL_LIVE_BASE, VIRTIO_GPU_CMD_TRANSFER_TO_HOST_3D, rect, width, height)) ||
 	    !virgl_submit_words(queue, words, sizeof(words) / sizeof(*words)) ||
 	    (draw_window && !virgl_alpha_draw(queue, VIRGL_WINDOW_VIEW, wx, wy,
 	        DARWINOS_FB_WINDOW_MAX_W, DARWINOS_FB_WINDOW_MAX_H, height)) ||
@@ -1754,9 +1792,9 @@ virgl_live_present(struct proc *p, user_addr_t src, boolean_t extended)
 		g_virgl_fb.last_window_y = wy;
 	}
 	if (upload_window) {
-		g_virgl_fb.texture_generation = v2.window_generation;
-		g_virgl_fb.texture_src = v2.window;
-		g_virgl_fb.texture_stride = v2.window_stride;
+		g_virgl_fb.texture_generation = v2->window_generation;
+		g_virgl_fb.texture_src = v2->window;
+		g_virgl_fb.texture_stride = v2->window_stride;
 		g_virgl_fb.texture_width = ww;
 		g_virgl_fb.texture_height = wh;
 	}
@@ -1779,10 +1817,24 @@ virgl_live_present(struct proc *p, user_addr_t src, boolean_t extended)
 			    rect.x, rect.y, rect.width, rect.height);
 		}
 	}
+	if (direct && g_virgl_fb.direct_test_fail_after) g_virgl_fb.direct_test_successes++;
+	g_virgl_fb.last_direct = direct;
+	g_virgl_fb.last_direct_base = direct ? frame->framebuffer : 0;
+	if (direct && !g_virgl_fb.direct_reported) {
+		kprintf("IOAccelerator: SkyLight VirGL GPU-first frame ready\n");
+		g_virgl_fb.direct_reported = TRUE;
+	}
+	if (retain_base && !g_virgl_fb.retained_reported) {
+		kprintf("IOAccelerator: SkyLight VirGL GPU-first retained base (no CPU copy or base transfer)\n");
+		g_virgl_fb.retained_reported = TRUE;
+	}
 	goto done;
 
 failed:
-	g_virgl_fb.failed = TRUE;
+	/* No DMA resources can be reused after a failed transport submission. */
+	__atomic_store_n(&g_virgl_fb.failed, TRUE, __ATOMIC_RELEASE);
+	g_virgl_fb.last_direct = FALSE;
+	g_virgl_fb.last_direct_base = 0;
 	virtio_gpu_reset(g_virgl_fb.common);
 	kprintf("IOAccelerator: SkyLight VirGL disabled after a failed frame\n");
 	error = EIO;
@@ -1823,10 +1875,16 @@ fb_present(struct proc *p, struct fb_present_args *uap, int32_t *retval)
 		*retval = 0;
 		return virtio_gpu_present(p, src);
 	}
-	if ((width == DARWINOS_FB_VIRGL_PRESENT || width == DARWINOS_FB_VIRGL_WINDOW_PRESENT) &&
-	    height == width && stride == 0) {
+	if (width == DARWINOS_FB_VIRGL_DIRECT_QUERY && height == width && stride == 0) {
 		*retval = 0;
-		return virgl_live_present(p, src, width == DARWINOS_FB_VIRGL_WINDOW_PRESENT);
+		if (proc_pid(p) != 1) return EPERM;
+		return g_virgl_fb.common && __atomic_load_n(&g_virgl_fb.direct_enabled, __ATOMIC_ACQUIRE) &&
+		    !__atomic_load_n(&g_virgl_fb.failed, __ATOMIC_ACQUIRE) ? 0 : ENODEV;
+	}
+	if ((width == DARWINOS_FB_VIRGL_PRESENT || width == DARWINOS_FB_VIRGL_WINDOW_PRESENT ||
+	    width == DARWINOS_FB_VIRGL_DIRECT_PRESENT) && height == width && stride == 0) {
+		*retval = 0;
+		return virgl_live_present(p, src, width);
 	}
 
 	unsigned int y_offset = (stride >> 16) & 0xffff;

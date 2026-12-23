@@ -116,7 +116,8 @@ static uint8_t  *g_vram;             /* zero-copy VRAM mapping, if available */
 static int       g_virtio_disabled;
 static int       g_virgl_disabled;
 static int       g_virgl_window_unsupported;
-/* Snapshot of the layer that was drawn into the current software frame. */
+static int       g_virgl_direct; /* queried once; never re-enabled after a rejected frame */
+/* Snapshot of the optional Terminal layer for this scene. */
 static struct darwinos_fb_window_layers g_present_window;
 static void      fb_present_layers(int x, int y, int w, int h);
 
@@ -586,7 +587,7 @@ composite_cursor(void)
         frame = ((int)(now_ms() / 80.0)) % c->num_frames;
     }
     const uint32_t *src_px = c->frames[frame];
-    if (!src_px) return;
+    if (!src_px) { g_cursor_pixels = NULL; return; }
 
     int mx = (int)(g_mouse_x + (g_mouse_tablet ? 0.5 : 0.0));
     int my = g_mouse_tablet ? (int)((g_h - 1) - g_mouse_y + 0.5)
@@ -597,8 +598,16 @@ composite_cursor(void)
     int cw = c->w;
     int ch = c->h;
 
-    /* Save background under cursor */
+    g_cur_x = cx;
+    g_cur_y = cy;
+    g_cur_w = cw;
+    g_cur_h = ch;
+    g_cursor_pixels = src_px;
+
     g_under_valid = 0;
+    if (g_virgl_direct) return; /* Submit sprite geometry; leave the CPU base untouched. */
+
+    /* Save background under the software cursor. */
     int x0 = cx < 0 ? 0 : cx;
     int y0 = cy < 0 ? 0 : cy;
     int x1 = cx + cw > g_w ? g_w : cx + cw;
@@ -619,12 +628,6 @@ composite_cursor(void)
         }
         g_under_valid = 1;
     }
-
-    g_cur_x = cx;
-    g_cur_y = cy;
-    g_cur_w = cw;
-    g_cur_h = ch;
-    g_cursor_pixels = src_px;
 
     /* Alpha blend cursor onto framebuffer */
     for (int y = 0; y < ch; y++) {
@@ -658,7 +661,7 @@ composite_cursor(void)
 static void
 cursor_restore(void)
 {
-    if (!g_under_valid) return;
+    if (g_virgl_direct || !g_under_valid) return;
     for (int r = 0; r < g_under_h; r++) {
         int sy = g_under_y + r;
         if (sy < 0 || sy >= g_h) continue;
@@ -673,7 +676,6 @@ static void
 fb_present_layers(int x, int y, int w, int h)
 {
     if (!g_virgl_disabled) {
-        pthread_mutex_lock(&g_lock);
         struct darwinos_fb_layers layers = {
             .frame = { (uintptr_t)g_fb, g_w, g_h, x, y, w, h },
         };
@@ -698,7 +700,6 @@ fb_present_layers(int x, int y, int w, int h)
         if (error != 0)
             error = ws_invoke(SYS_FB, (long)&layers, DARWINOS_FB_VIRGL_PRESENT,
                               DARWINOS_FB_VIRGL_PRESENT, 0);
-        pthread_mutex_unlock(&g_lock);
         if (error == 0)
             return;
         if (error != EBUSY) {
@@ -889,10 +890,11 @@ static int g_recovery_dragging = 0;
 static int g_show_disk_utility = 1;
 static double g_disk_utility_x = 0;
 static double g_disk_utility_y = 0;
-static int g_disk_utility_w = 940;
-static int g_disk_utility_h = 600;
-static int g_disk_utility_prev_w = 940;
-static int g_disk_utility_prev_h = 600;
+enum { kDUDefaultW = 940, kDUDefaultH = 600 };
+static int g_disk_utility_w = kDUDefaultW;
+static int g_disk_utility_h = kDUDefaultH;
+static int g_disk_utility_prev_w = kDUDefaultW;
+static int g_disk_utility_prev_h = kDUDefaultH;
 static double g_disk_utility_prev_x = 0;
 static double g_disk_utility_prev_y = 0;
 static int g_disk_utility_is_zoomed = 0;
@@ -1569,10 +1571,20 @@ draw_terminal_window(int full_scene)
                        !g_desktop_mode && !g_show_about && g_active_menu < 0 &&
                        ty >= MENUBAR_H && cur_w <= DARWINOS_FB_WINDOW_MAX_W &&
                        cur_h <= DARWINOS_FB_WINDOW_MAX_H;
-    if (export_layer && !g_term_underlay)
+    if (export_layer && !g_virgl_direct && !g_term_underlay)
         g_term_underlay = malloc((size_t)DARWINOS_FB_WINDOW_MAX_W *
                                  DARWINOS_FB_WINDOW_MAX_H * sizeof(*g_term_underlay));
-    export_layer = export_layer && g_term_underlay;
+    export_layer = export_layer && (g_virgl_direct || g_term_underlay);
+    if (export_layer) {
+        g_present_window = (struct darwinos_fb_window_layers){
+            .window = (uintptr_t)g_term_window_pixels,
+            .window_x = tx, .window_y = ty, .window_width = cur_w, .window_height = cur_h,
+            .window_stride = cur_w * sizeof(uint32_t), .window_generation = g_term_surface_generation,
+        };
+        if (g_virgl_direct) return; /* Terminal is drawn only by the GPU. */
+        g_present_window.window_underlay = (uintptr_t)g_term_underlay;
+        g_present_window.window_underlay_stride = cur_w * sizeof(uint32_t);
+    }
     for (int sy = top; sy < bottom; sy++) {
         const size_t local = (size_t)(sy - ty) * cur_w + (left - tx);
         uint32_t *dst = g_fb + (size_t)sy * g_w + left;
@@ -1582,57 +1594,60 @@ draw_terminal_window(int full_scene)
         for (int dx = 0; dx < right - left; dx++)
             dst[dx] = blend_pixel(dst[dx], src[dx]);
     }
-    if (export_layer) {
-        g_present_window = (struct darwinos_fb_window_layers){
-            .window = (uintptr_t)g_term_window_pixels, .window_underlay = (uintptr_t)g_term_underlay,
-            .window_x = tx, .window_y = ty, .window_width = cur_w, .window_height = cur_h,
-            .window_stride = cur_w * sizeof(uint32_t), .window_underlay_stride = cur_w * sizeof(uint32_t),
-            .window_generation = g_term_surface_generation,
-        };
-    }
 }
 /* Disk Utility is drawn live from the SwiftUI component kit. The surface is
  * only re-rendered when the view state actually changes. */
 static inline void
 draw_disk_utility_window(void)
 {
-    static uint32_t *du_surf = NULL;
+    static uint32_t *du_surf;
+    static size_t du_capacity;
     static DUState du_prev;
-    static int du_valid = 0;
-    static int prev_w = 0, prev_h = 0;
-    int du_x, du_y, row, col;
+    static int du_valid, prev_w, prev_h;
 
     if (!g_show_disk_utility || !g_fb) return;
+    const int w = g_disk_utility_w, h = g_disk_utility_h;
+    /* The default window can be clipped on a small display. Resized windows
+     * need no more than the display extent, and must fit our surface budget. */
+    const size_t max_pixels = (size_t)256 * 1024 * 1024 / sizeof(*du_surf);
+    if (w <= 0 || h <= 0 || (w > g_w && w > kDUDefaultW) ||
+        (h > g_h && h > kDUDefaultH) || (size_t)w > max_pixels / (size_t)h)
+        return;
+
+    const int du_x = (int)g_disk_utility_x, du_y = (int)g_disk_utility_y;
+    const int left = du_x < 0 ? 0 : du_x, top = du_y < 0 ? 0 : du_y;
+    const int64_t end_x = (int64_t)du_x + w, end_y = (int64_t)du_y + h;
+    const int right = end_x > g_w ? g_w : (int)end_x;
+    const int bottom = end_y > g_h ? g_h : (int)end_y;
+    if (left >= right || top >= bottom) return;
+
     du_ensure_ready();
-
-    du_x = (int)g_disk_utility_x;
-    du_y = (int)g_disk_utility_y;
-
-    if (!du_surf) {
-        du_surf = (uint32_t *)calloc((size_t)TERM_MAX_W * (size_t)TERM_MAX_H, 4);
-        if (!du_surf) return;
-    }
     DUState visible = g_du;
     visible.status_ttl = g_du.status_ttl != 0;
     visible.caret_ticks = 0;
-    if (!du_valid || prev_w != g_disk_utility_w || prev_h != g_disk_utility_h || memcmp(&du_prev, &visible, sizeof visible) != 0) {
-        du_render_state_buf(du_surf, g_disk_utility_w, g_disk_utility_h, g_disk_utility_w, &g_du);
+    if (!du_valid || prev_w != w || prev_h != h || memcmp(&du_prev, &visible, sizeof visible) != 0) {
+        size_t bytes = (size_t)w * (size_t)h * sizeof(*du_surf);
+        if (bytes > du_capacity) {
+            uint32_t *grown = realloc(du_surf, bytes);
+            if (!grown) return;
+            du_surf = grown;
+            du_capacity = bytes;
+        }
+        /* Antialiased edges blend onto their destination. Always start a
+         * new raster from transparent pixels, never the previous cached view. */
+        memset(du_surf, 0, bytes);
+        du_render_state_buf(du_surf, w, h, w, &g_du);
         du_prev = visible;
-        prev_w = g_disk_utility_w;
-        prev_h = g_disk_utility_h;
+        prev_w = w;
+        prev_h = h;
         du_valid = 1;
     }
 
-    for (row = 0; row < g_disk_utility_h && (du_y + row) < g_h; row++) {
-        uint32_t *dst;
-        const uint32_t *src;
-        if (du_y + row < 0) continue;
-        dst = g_fb + (size_t)(du_y + row) * (size_t)g_w + du_x;
-        src = du_surf + (size_t)row * (size_t)g_disk_utility_w;
-        for (col = 0; col < g_disk_utility_w; col++) {
-            if (du_x + col < 0 || du_x + col >= g_w) continue;
-            dst[col] = blend_pixel(dst[col], src[col]);
-        }
+    for (int sy = top; sy < bottom; sy++) {
+        uint32_t *dst = g_fb + (size_t)sy * g_w + left;
+        const uint32_t *src = du_surf + (size_t)(sy - du_y) * w + (left - du_x);
+        for (int dx = 0; dx < right - left; dx++)
+            dst[dx] = blend_pixel(dst[dx], src[dx]);
     }
 }
 
@@ -2643,7 +2658,7 @@ composite_ex(int is_drag, int sc_x, int sc_y, int sc_w, int sc_h)
     double t_after_commit = 0.0;
 
     /* A new scene invalidates the previous layer; cursor-only presents don't. */
-    g_present_window.window = 0;
+    g_present_window = (struct darwinos_fb_window_layers){0};
 
     if (!g_mtl_device || !g_mtl_queue || !g_mtl_screen || !g_mtl_pipe_window) {
         /* Fallback CPU desktop clear with authentic radial vignette */
@@ -2792,6 +2807,58 @@ static inline void
 composite(void)
 {
     composite_ex(0, 0, 0, g_w, g_h);
+}
+
+/* All callers hold g_lock across composition and presentation. A clean base
+ * must never reach legacy scanout, even if the first direct submission fails. */
+static void
+fb_finish_locked(int x, int y, int w, int h, uint32_t flags)
+{
+    if (g_virgl_direct) {
+        static int logged_active, last_visible;
+        struct darwinos_fb_direct_layers packet = { .window_frame = g_present_window, .flags = flags };
+        struct darwinos_fb_layers *layers = &packet.window_frame.cursor_frame;
+        int visible = !g_cursor_hidden && g_cursor_pixels &&
+                      g_cur_x > -g_cur_w && g_cur_x < g_w && g_cur_y > -g_cur_h && g_cur_y < g_h;
+
+        if (flags == DARWINOS_FB_DIRECT_BASE_UNCHANGED && !visible && !last_visible)
+            return; /* No cursor to add, move, or erase. */
+
+        int left = x < 0 ? 0 : x, top = y < 0 ? 0 : y;
+        int right = x + w > g_w ? g_w : x + w, bottom = y + h > g_h ? g_h : y + h;
+        if (left >= right || top >= bottom) {
+            /* The kernel also includes the previous cursor's visible footprint. */
+            left = top = 0; right = bottom = 1;
+        }
+        layers->frame = (struct darwinos_fb_region){
+            (uintptr_t)g_fb, g_w, g_h, left, top, right - left, bottom - top
+        };
+        if (visible) {
+            layers->cursor = (uintptr_t)g_cursor_pixels;
+            layers->cursor_x = g_cur_x; layers->cursor_y = g_cur_y;
+            layers->cursor_width = g_cur_w; layers->cursor_height = g_cur_h;
+        }
+        long error = ws_invoke(SYS_FB, (long)&packet, DARWINOS_FB_VIRGL_DIRECT_PRESENT,
+                               DARWINOS_FB_VIRGL_DIRECT_PRESENT, 0);
+        if (!error) {
+            last_visible = visible;
+            if (!logged_active) {
+                logged_active = 1;
+                wslog("SkyLight: VirGL direct active (no GOP mirror)");
+            }
+            return;
+        }
+
+        g_virgl_direct = 0;
+        wslog("SkyLight: VirGL direct fallback error=%ld; rebuilding full software frame", error);
+        fill_rect_bg(0, 0, g_w, g_h);
+        composite(); /* Regenerates software sprites and underlays without replacing g_fb. */
+        x = y = 0; w = g_w; h = g_h;
+    }
+    if (x == 0 && y == 0 && w == g_w && h == g_h)
+        fb_present();
+    else
+        fb_present_rect(x, y, w, h);
 }
 
 /* ------------------------------------------------------------------ */
@@ -3830,6 +3897,7 @@ if (under && under->surface) {
     }
 
     /* Dynamic Cursor Update on Hover over Disk Utility Window */
+    int hover_cursor = -1;
     if (g_show_disk_utility) {
         double dux = px - g_disk_utility_x;
         double duy = screen_y - g_disk_utility_y;
@@ -3845,12 +3913,7 @@ if (under && under->surface) {
             else if (near_r || near_l) target_cursor = WSCURSOR_RESIZE_LEFTRIGHT;
             else if (near_b) target_cursor = WSCURSOR_RESIZE_UPDOWN;
 
-            if (g_current_cursor_id != target_cursor) {
-                cursor_restore();
-                g_current_cursor_id = target_cursor;
-                composite_cursor();
-                g_dirty = 1;
-            }
+            hover_cursor = target_cursor;
         }
     }
 
@@ -3871,15 +3934,18 @@ if (under && under->surface) {
             else if (near_b) target_cursor = WSCURSOR_RESIZE_UPDOWN;
             else if (win_body_y > 28.0) target_cursor = WSCURSOR_IBEAM;
 
-            if (g_current_cursor_id != target_cursor) {
-                cursor_restore();
-                g_current_cursor_id = target_cursor;
-                composite_cursor();
-                g_dirty = 1;
-            }
-        } else if (g_current_cursor_id != WSCURSOR_ARROW && !g_term_dragging && g_term_resize_mode == TERM_RESIZE_NONE) {
+            hover_cursor = target_cursor;
+        } else if (hover_cursor < 0 && !g_term_dragging && g_term_resize_mode == TERM_RESIZE_NONE) {
+            hover_cursor = WSCURSOR_ARROW;
+        }
+    }
+    if (hover_cursor >= 0 && g_current_cursor_id != hover_cursor) {
+        if (g_virgl_direct) {
+            g_current_cursor_id = hover_cursor;
+            g_cursor_moved = 1;
+        } else {
             cursor_restore();
-            g_current_cursor_id = WSCURSOR_ARROW;
+            g_current_cursor_id = hover_cursor;
             composite_cursor();
             g_dirty = 1;
         }
@@ -4266,6 +4332,7 @@ rpc_window_destroy(WSPortMessage *m, mach_port_t reply)
             win_unlink(w);
             if (g_curWin == w) g_curWin = NULL;
             if (g_dragWin == w) g_dragWin = NULL;
+            if (g_drag_last_win == w) g_drag_last_win = NULL;
             win_free(w);
         }
     }
@@ -4303,7 +4370,7 @@ rpc_application_activate(WSPortMessage *m, mach_port_t reply)
 }
 
 static void
-handle_rpc(WSPortMessage *m)
+handle_rpc_locked(WSPortMessage *m)
 {
     mach_port_t reply = MACH_PORT_NULL;
     struct wsRPCBase *base;
@@ -4439,29 +4506,39 @@ handle_rpc(WSPortMessage *m)
         break;
 
     case kCGDisplayHideCursor:
-        g_cursor_hidden++;
-        reply_simple(reply, code, 0, 0, 0, 0);
-        break;
-
-    case kCGDisplayShowCursor:
-        if (g_cursor_hidden > 0)
+    case kCGDisplayShowCursor: {
+        int was_hidden = g_cursor_hidden != 0;
+        if (code == kCGDisplayHideCursor)
+            g_cursor_hidden++;
+        else if (g_cursor_hidden > 0)
             g_cursor_hidden--;
+        if (g_virgl_direct) {
+            if (was_hidden != (g_cursor_hidden != 0)) g_cursor_moved = 1;
+        } else {
+            g_dirty = 1;
+        }
         reply_simple(reply, code, 0, 0, 0, 0);
-        break;
+        return;
+    }
 
     case kCGSetSystemCursor:
         if (m->len >= sizeof(struct wsRPCSimple)) {
             struct wsRPCSimple *s = (struct wsRPCSimple *)m->data;
             int new_id = (int)s->val1;
             if (new_id >= 0 && new_id < WSCURSOR_COUNT && new_id != g_current_cursor_id) {
-                cursor_restore();
-                g_current_cursor_id = new_id;
-                composite_cursor();
-                g_dirty = 1;
+                if (g_virgl_direct) {
+                    g_current_cursor_id = new_id;
+                    g_cursor_moved = 1;
+                } else {
+                    cursor_restore();
+                    g_current_cursor_id = new_id;
+                    composite_cursor();
+                }
             }
         }
+        if (!g_virgl_direct) g_dirty = 1;
         reply_simple(reply, code, 0, 0, 0, 0);
-        break;
+        return;
 
     case kCGDisplayMoveCursorToPoint:
     case kCGWarpMouseCursorPosition:
@@ -4469,9 +4546,14 @@ handle_rpc(WSPortMessage *m)
             struct wsRPCSimple *s = (struct wsRPCSimple *)m->data;
             g_mouse_x = (double)s->val1;
             g_mouse_y = (double)g_h - (double)s->val2;
+            if (g_virgl_direct) {
+                g_mouse_y -= 1;
+                g_cursor_moved = 1;
+            }
         }
+        if (!g_virgl_direct) g_dirty = 1;
         reply_simple(reply, code, 0, 0, 0, 0);
-        break;
+        return;
 
     case kCGGetLastMouseDelta:
         reply_simple(reply, code, (uint32_t)g_mouse_x, (uint32_t)g_mouse_y, 0, 0);
@@ -4539,6 +4621,7 @@ handle_rpc(WSPortMessage *m)
         reply_failure(reply, code);
         break;
     }
+    g_dirty = 1; /* Cursor-only RPCs have already queued their own damage. */
 }
 
 static void
@@ -4560,6 +4643,7 @@ handle_register(WSPortMessage *m)
         wslog("WindowServer: registered %s pid=%u port=%u",
               a->bundleID, (unsigned)a->pid, (unsigned)a->eventPort);
     }
+    g_dirty = 1;
     pthread_mutex_unlock(&g_lock);
 }
 
@@ -4654,7 +4738,7 @@ render_thread(void *arg)
 
             /* Leaving separate Terminal composition: rebuild the flattened scene
              * once before returning to partial drag presents. */
-            if (was_drag && g_present_window.window) {
+            if (was_drag && (g_virgl_direct || g_present_window.window)) {
                 pres_x = pres_y = 0;
                 pres_w = g_w;
                 pres_h = g_h;
@@ -4663,37 +4747,35 @@ render_thread(void *arg)
             /* Clear dirty box to clean background color #261f1f */
             fill_rect_bg(pres_x, pres_y, pres_w, pres_h);
 
-            composite_ex(was_drag, pres_x, pres_y, pres_w, pres_h);
-            pthread_mutex_unlock(&g_lock);
+            composite_ex(was_drag && !g_virgl_direct, pres_x, pres_y, pres_w, pres_h);
             t2 = now_ms();
-
-            if (was_drag && pres_w > 0 && pres_h > 0) {
-                fb_present_rect(pres_x, pres_y, pres_w, pres_h);
-            } else {
-                fb_present();
-            }
-            t3 = now_ms();
             g_dirty = 0;
             g_cursor_moved = 0;
+            if (pres_w > 0 && pres_h > 0)
+                fb_finish_locked(pres_x, pres_y, pres_w, pres_h, 0);
+            else
+                fb_finish_locked(0, 0, g_w, g_h, 0);
+            pthread_mutex_unlock(&g_lock);
+            t3 = now_ms();
             full = 1;
-        } else if (g_cursor_moved && !g_cursor_hidden) {
-            int ox = g_cur_x, oy = g_cur_y;      /* old arrow anchor */
+        } else if (g_cursor_moved && (!g_cursor_hidden || g_virgl_direct)) {
+            int ox = g_cur_x, oy = g_cur_y, ow = g_cur_w, oh = g_cur_h;
             int nx, ny, x0, y0, x1, y1;
 
             cursor_restore();
             composite_cursor();
             nx = g_cur_x;
             ny = g_cur_y;
-            pthread_mutex_unlock(&g_lock);
             t2 = now_ms();
 
             x0 = ox < nx ? ox : nx;
             y0 = oy < ny ? oy : ny;
-            x1 = (ox + g_cur_w) > (nx + g_cur_w) ? ox + g_cur_w : nx + g_cur_w;
-            y1 = (oy + g_cur_h) > (ny + g_cur_h) ? oy + g_cur_h : ny + g_cur_h;
-            fb_present_rect(x0, y0, x1 - x0, y1 - y0);
-            t3 = now_ms();
+            x1 = (ox + ow) > (nx + g_cur_w) ? ox + ow : nx + g_cur_w;
+            y1 = (oy + oh) > (ny + g_cur_h) ? oy + oh : ny + g_cur_h;
             g_cursor_moved = 0;
+            fb_finish_locked(x0, y0, x1 - x0, y1 - y0, DARWINOS_FB_DIRECT_BASE_UNCHANGED);
+            pthread_mutex_unlock(&g_lock);
+            t3 = now_ms();
             full = 0;
         } else {
             pthread_mutex_unlock(&g_lock);
@@ -4821,6 +4903,8 @@ main(int argc, char **argv)
 
     fb_map();
     fb_alloc();
+    g_virgl_direct = ws_invoke(SYS_FB, 0, DARWINOS_FB_VIRGL_DIRECT_QUERY,
+                               DARWINOS_FB_VIRGL_DIRECT_QUERY, 0) == 0;
     g_about_x = (g_w - ABOUT_WINDOW_W) / 2.0;
     g_about_y = (g_h - ABOUT_WINDOW_H) / 2.0;
     g_term_x = (g_w - (g_term_body_w + 32)) / 2.0;
@@ -4830,10 +4914,13 @@ main(int argc, char **argv)
     g_disk_utility_y = (g_h - g_disk_utility_h) / 2.0;
     ws_metal_init();
 
-    /* publish the first frame before any client connects */
+    /* Publish the first frame before any client connects. */
+    pthread_mutex_lock(&g_lock);
+    fill_rect_bg(0, 0, g_w, g_h);
     composite();
-    fb_present();
     g_dirty = 0;
+    fb_finish_locked(0, 0, g_w, g_h, 0);
+    pthread_mutex_unlock(&g_lock);
 
     g_ready = 1;
 
@@ -4869,12 +4956,14 @@ main(int argc, char **argv)
         switch (m->portMsg.header.msgh_id) {
         case MSG_ID_PORT:
             handle_register(&m->portMsg);
-            g_dirty = 1;
             break;
 
         case MSG_ID_RPC:
-            handle_rpc(&m->portMsg);
-            g_dirty = 1;
+            /* One lock owner covers every return path, including cursor-only
+             * updates and native window surface replacement/destruction. */
+            pthread_mutex_lock(&g_lock);
+            handle_rpc_locked(&m->portMsg);
+            pthread_mutex_unlock(&g_lock);
             break;
 
         case MSG_ID_INLINE:

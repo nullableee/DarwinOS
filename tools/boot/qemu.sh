@@ -35,6 +35,25 @@ except OSError as error:
 PY
 fi
 
+if [[ $1 != prepare && ${DARWINOS_VIRGL_DIRECT:-0} == 1 &&
+      ( ${DARWINOS_VIRGL_SKYLIGHT:-0} != 1 || ${DARWINOS_VIRGL_TEST:-0} == 1 ) ]]; then
+    printf 'DARWINOS_VIRGL_DIRECT=1 requires DARWINOS_VIRGL_SKYLIGHT=1 and no synthetic VirGL test.\n' >&2
+    exit 2
+fi
+
+direct_test_fail_after=${DARWINOS_VIRGL_DIRECT_TEST_FAIL_AFTER:-}
+if [[ $1 != prepare && -n $direct_test_fail_after ]]; then
+    if [[ ${DARWINOS_VIRGL_DIRECT:-0} != 1 || ${DARWINOS_VIRGL_SKYLIGHT:-0} != 1 ]]; then
+        printf 'DARWINOS_VIRGL_DIRECT_TEST_FAIL_AFTER requires DARWINOS_VIRGL_SKYLIGHT=1 and DARWINOS_VIRGL_DIRECT=1.\n' >&2
+        exit 2
+    fi
+    if [[ ! $direct_test_fail_after =~ ^0*([1-9][0-9]{0,5}|1000000)$ ]]; then
+        printf 'DARWINOS_VIRGL_DIRECT_TEST_FAIL_AFTER must be a decimal integer from 1 to 1000000.\n' >&2
+        exit 2
+    fi
+    direct_test_fail_after=${BASH_REMATCH[1]}  # No octal-looking prefix in guest boot args.
+fi
+
 mkdir -p -- "$out"
 out=$(cd -- "$out" && pwd)
 esp=$out/esp/EFI/BOOT
@@ -127,6 +146,7 @@ fi
 
 boot_media=()
 if [[ $1 == run-target ]]; then
+    # Guest arguments, including virgl_direct=1, come from make_test_disk.sh.
     root_image=$2
     if [[ ! -f $root_image ]]; then
         printf 'Expected a raw target image: %s\n' "$root_image" >&2
@@ -148,6 +168,10 @@ else
         scanout_arg=' virgl_test=1'
     elif [[ ${DARWINOS_VIRGL_SKYLIGHT:-0} == 1 ]]; then
         scanout_arg=' virgl_skylight=1'
+        if [[ ${DARWINOS_VIRGL_DIRECT:-0} == 1 ]]; then scanout_arg+=' virgl_direct=1'; fi
+        if [[ -n $direct_test_fail_after ]]; then
+            scanout_arg+=" virgl_direct_test_fail_after=$direct_test_fail_after"
+        fi
         if [[ ${DARWINOS_VIRGL_READBACK:-0} == 1 ]]; then scanout_arg+=' virgl_readback=1'; fi
     elif [[ ${DARWINOS_VIRTIO_SKYLIGHT:-0} == 1 ]]; then
         scanout_arg=' virtio_skylight=1'

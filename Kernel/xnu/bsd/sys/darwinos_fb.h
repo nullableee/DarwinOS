@@ -7,6 +7,9 @@
 #define DARWINOS_FB_VIRTIO_PRESENT 6
 #define DARWINOS_FB_VIRGL_PRESENT 7
 #define DARWINOS_FB_VIRGL_WINDOW_PRESENT 8
+#define DARWINOS_FB_VIRGL_DIRECT_PRESENT 9
+#define DARWINOS_FB_VIRGL_DIRECT_QUERY 10
+#define DARWINOS_FB_DIRECT_BASE_UNCHANGED (1U << 0)
 #define DARWINOS_FB_CURSOR_EDGE 48
 #define DARWINOS_FB_WINDOW_MAX_W 1024
 #define DARWINOS_FB_WINDOW_MAX_H 768
@@ -43,6 +46,22 @@ struct darwinos_fb_window_layers {
 	int32_t window_x, window_y;
 	uint32_t window_width, window_height, window_stride, window_underlay_stride;
 	uint64_t window_generation;
+};
+
+/*
+ * Selectors 9/10 are the opt-in GPU-first path; query availability before
+ * presenting. In selector 9 the framebuffer is the clean base, without the
+ * separately supplied Terminal and cursor sprites. Their geometry and pixel
+ * formats match selector 8, but neither sprite needs an underlay. The base is
+ * not a software-composited frame suitable for passing to selectors 7 or 8.
+ *
+ * Set BASE_UNCHANGED only for cursor-only updates following a successful
+ * direct present; it permits reuse of the last uploaded base. All other
+ * flag bits and reserved must be zero.
+ */
+struct darwinos_fb_direct_layers {
+	struct darwinos_fb_window_layers window_frame;
+	uint32_t flags, reserved;
 };
 
 #endif
