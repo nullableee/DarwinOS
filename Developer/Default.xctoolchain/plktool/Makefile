@@ -26,13 +26,15 @@ LDFLAGS = -L${TOOLCHAIN}/usr/lib \
 	  -lz -lbsd -lc++
 
 .if "${.MAKE.OS}" == "Linux"
-all: ${TOOLS}/plktool
+# plktool links against CoreFoundation; the in-tree CF is Mach-O and the
+# full CF+dispatch host build is not available on Linux.  Building the rest
+# of the world is still useful, so skip plktool here and let kernelcache
+# generation be handled separately.
+all: .PHONY
+	@echo "Skipping plktool on Linux host (requires host CoreFoundation)"
 
-${TOOLCHAIN}/usr/lib/libkxld.a: .PHONY
-	${MAKE} -C ${ROOT_SOURCE_DIR}/Kernel/xnu/libkern/kxld all
-
-${TOOLS}/plktool: ${TOOLCHAIN}/usr/lib/libkxld.a ${OBJS} ${.CURDIR}/Makefile
-	${HOST_CXX} -o ${.TARGET} ${OBJS} ${LDFLAGS}
+${TOOLS}/plktool: .PHONY
+	@echo "Skipping plktool on Linux host (requires host CoreFoundation)"
 .else
 all: .PHONY
 ${TOOLS}/plktool: .PHONY

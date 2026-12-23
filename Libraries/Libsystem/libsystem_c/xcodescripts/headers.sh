@@ -19,7 +19,13 @@ CP=cp
 UNIFDEF=unifdef
 FIND=find
 RM=rm
-ED=ed
+# The only ed script used below deletes a //Begin-Libc ... //End-Libc block.
+# Linux hosts often lack ed; fall back to sed for that case.
+if command -v ed >/dev/null 2>&1; then
+	ED=ed
+else
+	ED=sed
+fi
 XARGS=xargs
 GREP=grep
 FGREP=fgrep
@@ -336,8 +342,13 @@ fi
 
 for i in `${FIND} "${HDRROOT}/${SDK_INSTALL_HEADERS_ROOT}" -name \*.h -print0 | ${XARGS} -0 ${GREP} -l '^//Begin-Libc'`; do
 	${CHMOD} u+w $i &&
-	${ECHO} ${ED} - $i \< ${SRCROOT}/xcodescripts/strip-header.ed &&
-	${ED} - $i < ${SRCROOT}/xcodescripts/strip-header.ed &&
+	if command -v ed >/dev/null 2>&1; then
+		${ECHO} ${ED} - $i \< ${SRCROOT}/xcodescripts/strip-header.ed
+		${ED} - $i < ${SRCROOT}/xcodescripts/strip-header.ed
+	else
+		${ECHO} ${ED} -i '/^\/\/Begin-Libc$/,/^\/\/End-Libc$/d' $i
+		${ED} -i '/^\/\/Begin-Libc$/,/^\/\/End-Libc$/d' $i
+	fi &&
 	${CHMOD} u-w $i || exit 1;
 done
 for i in `${FIND} "${HDRROOT}/${SDK_INSTALL_HEADERS_ROOT}" -name \*.h -print0 | ${XARGS} -0 ${FGREP} -l -e UNIFDEF -e OPEN_SOURCE -e _USE_EXTENDED_LOCALES_`; do

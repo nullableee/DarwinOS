@@ -7,7 +7,6 @@ include(${LLVM_COMMON_CMAKE_UTILS}/Modules/CMakePolicy.cmake
   NO_POLICY_SCOPE)
 
 set(CMAKE_BUILD_WITH_INSTALL_NAME_DIR ON)
-add_compile_options(-w -Wno-error=global-constructors)
 
 if(NOT DEFINED LLVM_VERSION_MAJOR)
   set(LLVM_VERSION_MAJOR 17)
@@ -59,6 +58,15 @@ set(LLVM_LIBDIR_SUFFIX "" CACHE STRING "Define suffix of library directory name 
 
 # Must go after `project(..)`.
 include(GNUInstallDirs)
+
+# Apple-Clang-only warning flag; host GCC does not know it.
+include(CheckCXXCompilerFlag)
+check_cxx_compiler_flag("-Wno-error=global-constructors" HAS_WNO_ERROR_GLOBAL_CTORS)
+if(HAS_WNO_ERROR_GLOBAL_CTORS)
+  add_compile_options(-w -Wno-error=global-constructors)
+else()
+  add_compile_options(-w)
+endif()
 
 # This C++ standard is required to build LLVM.
 set(LLVM_REQUIRED_CXX_STANDARD 17)

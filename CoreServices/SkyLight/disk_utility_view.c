@@ -17,12 +17,18 @@
 #include <stdio.h>
 #include <math.h>
 #include <sys/mount.h>
+#include <sys/ioctl.h>
+#define __APPLE_API_UNSTABLE
+#include <hfs/hfs_mount.h>
+#undef __APPLE_API_UNSTABLE
 #include <sys/disk.h>
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <unistd.h>
 #include <errno.h>
-#include <dirent.h>
+#include <fts.h>
+#include <stdlib.h>
+#include <string.h>
 
 /* --- Palette: Authentic macOS Dark Mode --- */
 #define C_WINDOW       su_rgba(28, 28, 30, 255)
@@ -258,7 +264,7 @@ static void draw_toolbar(SUCanvas *c, const DULayout *L, const DUState *s)
     /* Action Tools */
     for (int i = 0; i < TOOL_COUNT; i++) {
         const char *lbl = TOOLS[i].label;
-        if (i == 4 && s->selected < s->count) {
+        if (i == 4 && s->selected >= 0 && s->selected < s->count) {
             lbl = s->vol[s->selected].mounted ? "Unmount" : "Mount";
         }
         glass_capsule(c, cx[i] - 18.0f, L->bar_cy - 16.0f, 36.0f, 32.0f);
@@ -688,17 +694,18 @@ static void render_view_menu(SUCanvas *c, const DULayout *L, const DUState *s)
     float w = 180.0f;
     float ih = 26.0f;
 
-    su_shadow_rrect(c, x, y, w, ih * 3.0f + 8.0f, 12.0f, 16.0f, 5.0f, su_rgba(0, 0, 0, 200));
-    su_fill_rrect(c, x, y, w, ih * 3.0f + 8.0f, 12.0f, C_POPOVER);
-    su_stroke_rrect(c, x, y, w, ih * 3.0f + 8.0f, 12.0f, 1.0f, su_rgba(255, 255, 255, 45));
+    su_shadow_rrect(c, x, y, w, ih * 4.0f + 8.0f, 12.0f, 16.0f, 5.0f, su_rgba(0, 0, 0, 200));
+    su_fill_rrect(c, x, y, w, ih * 4.0f + 8.0f, 12.0f, C_POPOVER);
+    su_stroke_rrect(c, x, y, w, ih * 4.0f + 8.0f, 12.0f, 1.0f, su_rgba(255, 255, 255, 45));
 
     const char *items[] = {
         s->sidebar ? "Hide Sidebar" : "Show Sidebar",
         "Show Only Volumes",
-        "Show All Devices"
+        "Show All Devices",
+        "Rescan Devices"
     };
 
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < 4; i++) {
         float iy = y + 4.0f + i * ih;
         int check = 0;
         if (i == 1 && s->view_mode == DU_VIEW_VOLUMES_ONLY) check = 1;
@@ -736,7 +743,7 @@ void du_render_state_buf(uint32_t *px, int w, int h, int stride, const DUState *
     draw_toolbar(c, &L, s);
 
     /* 4. Content Area */
-    if (s->selected < s->count) {
+    if (s->selected >= 0 && s->selected < s->count) {
         const DUVolume *v = &s->vol[s->selected];
 
         /* Big Hardware Icon */
@@ -752,41 +759,48 @@ void du_render_state_buf(uint32_t *px, int w, int h, int stride, const DUState *
         /* Capacity Chip */
         char cap_str[32];
         if (v->cap_gb >= 1000.0f) snprintf(cap_str, sizeof cap_str, "%.0f TB", v->cap_gb / 1000.0f);
-        else snprintf(cap_str, sizeof cap_str, "%.2f GB", v->cap_gb);
+        else if (v->cap_gb >= 1.0f) snprintf(cap_str, sizeof cap_str, "%.2f GB", v->cap_gb);
+        else if (v->cap_gb > 0) snprintf(cap_str, sizeof cap_str, "%.0f MB", v->cap_gb * 1024.0f);
+        else snprintf(cap_str, sizeof cap_str, "--");
         capacity_chip(c, L.chip_x, L.chip_y, L.chip_w, L.chip_h, cap_str, v->shared_vols);
 
-        /* Progress Bar */
-        float used_f = v->cap_gb > 0.0f ? (v->used_gb / v->cap_gb) : 0.0f;
-        float other_f = v->cap_gb > 0.0f ? (v->other_gb / v->cap_gb) : 0.0f;
-        capacity_bar(c, L.bar_x, L.bar_y, L.bar_w, L.bar_h, used_f, other_f);
+        /* Usage is available only for mounted filesystems. */
+        if (v->mounted) {
+            float used_f = v->cap_gb > 0.0f ? (v->used_gb / v->cap_gb) : 0.0f;
+            float other_f = v->cap_gb > 0.0f ? (v->other_gb / v->cap_gb) : 0.0f;
+            capacity_bar(c, L.bar_x, L.bar_y, L.bar_w, L.bar_h, used_f, other_f);
 
-        /* Legend - responsive 3-column distribution */
-        char u_str[32], o_str[32], f_str[32];
-        if (v->used_gb >= 1.0f) snprintf(u_str, sizeof u_str, "%.2f GB", v->used_gb);
-        else snprintf(u_str, sizeof u_str, "%.1f MB", v->used_gb * 1024.0f);
+            /* Legend - responsive 3-column distribution */
+            char u_str[32], o_str[32], f_str[32];
+            if (v->used_gb >= 1.0f) snprintf(u_str, sizeof u_str, "%.2f GB", v->used_gb);
+            else snprintf(u_str, sizeof u_str, "%.1f MB", v->used_gb * 1024.0f);
 
-        if (v->other_gb > 0.0f) snprintf(o_str, sizeof o_str, "%.1f MB", v->other_gb);
-        else snprintf(o_str, sizeof o_str, "--");
+            if (v->other_gb > 0.0f) snprintf(o_str, sizeof o_str, "%.1f MB", v->other_gb);
+            else snprintf(o_str, sizeof o_str, "--");
 
-        float free_gb = v->cap_gb - v->used_gb - v->other_gb;
-        if (free_gb < 0.0f) free_gb = 0.0f;
-        if (free_gb >= 1000.0f) snprintf(f_str, sizeof f_str, "%.2f TB", free_gb / 1000.0f);
-        else snprintf(f_str, sizeof f_str, "%.2f GB", free_gb);
+            float free_gb = v->cap_gb - v->used_gb - v->other_gb;
+            if (free_gb < 0.0f) free_gb = 0.0f;
+            if (free_gb >= 1000.0f) snprintf(f_str, sizeof f_str, "%.2f TB", free_gb / 1000.0f);
+            else snprintf(f_str, sizeof f_str, "%.2f GB", free_gb);
 
-        float leg_step = L.bar_w / 3.0f;
-        legend_dot(c, L.bar_x, L.leg_y, L.leg_v_y, "Used", u_str, su_rgba(10, 132, 255, 255), 0);
-        legend_dot(c, L.bar_x + leg_step, L.leg_y, L.leg_v_y, "Other Volumes", o_str, su_rgba(100, 100, 105, 255), 0);
-        legend_dot(c, L.bar_x + leg_step * 2.0f, L.leg_y, L.leg_v_y, "Free", f_str, 0, 1);
+            float leg_step = L.bar_w / 3.0f;
+            legend_dot(c, L.bar_x, L.leg_y, L.leg_v_y, "Used", u_str, su_rgba(10, 132, 255, 255), 0);
+            legend_dot(c, L.bar_x + leg_step, L.leg_y, L.leg_v_y, "Other Volumes", o_str, su_rgba(100, 100, 105, 255), 0);
+            legend_dot(c, L.bar_x + leg_step * 2.0f, L.leg_y, L.leg_v_y, "Free", f_str, 0, 1);
+        }
 
-        /* Detail Grid - 4 authentic rows, zero overlap */
+        /* Detail Grid */
         char avail_str[64];
-        snprintf(avail_str, sizeof avail_str, "%s (purgeable 1.15 GB)", f_str);
+        if (v->mounted)
+            snprintf(avail_str, sizeof avail_str, "%.1f MB", (v->cap_gb - v->used_gb) * 1024.0f);
+        else
+            snprintf(avail_str, sizeof avail_str, "--");
 
         GridItem left[4] = {
             {"Mount Point:", v->mount},
             {"Capacity:", cap_str},
             {"Available:", avail_str},
-            {"Used:", u_str}
+            {"Access:", v->mounted ? (v->read_only ? "Read Only" : "Read/Write") : "--"}
         };
         GridItem right[4] = {
             {"Type:", v->fs},
@@ -800,6 +814,8 @@ void du_render_state_buf(uint32_t *px, int w, int h, int stride, const DUState *
         if (s->status_str[0] && s->status_ttl > 0) {
             su_text_top(c, SU_MED12, L.cx0, L.grid_y + gh + 14.0f, s->status_str, C_TEXT2);
         }
+    } else {
+        su_text_top(c, SU_MED13, L.cx0, L.title_top, "No storage devices found", C_TEXT2);
     }
 
     /* 5. View Menu Popover */
@@ -841,13 +857,14 @@ int du_hit_state(const DUState *s, int px, int py, int w, int h)
 
     /* View Menu Popover open */
     if (s->view_menu) {
-        float mx = L.view_x, my = L.view_y + L.view_h + 6.0f, mw = 180.0f, mh = 26.0f * 3.0f + 8.0f;
+        float mx = L.view_x, my = L.view_y + L.view_h + 6.0f, mw = 180.0f, mh = 26.0f * 4.0f + 8.0f;
         if (in_rect(fx, fy, mx, my, mw, mh)) {
             float rel_y = fy - my - 4.0f;
             int idx = (int)(rel_y / 26.0f);
             if (idx == 0) return DU_HIT_VIEWMENU_SIDEBAR;
             if (idx == 1) return DU_HIT_VIEWMENU_VOLUMES;
             if (idx == 2) return DU_HIT_VIEWMENU_ALL;
+            if (idx == 3) return DU_HIT_VIEWMENU_RESCAN;
         }
     }
 
@@ -932,6 +949,53 @@ int du_hit_state(const DUState *s, int px, int py, int w, int h)
     return DU_HIT_NONE;
 }
 
+static void du_toggle_mount(DUState *s)
+{
+    char device[sizeof s->vol[0].device];
+    snprintf(device, sizeof device, "%s", s->vol[s->selected].device);
+    du_refresh_storage(s);
+    if (s->selected < 0 || strcmp(s->vol[s->selected].device, device) != 0)
+        return;
+
+    const DUVolume *v = &s->vol[s->selected];
+    char target[64];
+    snprintf(target, sizeof target, "/Volumes/%s", device);
+    const char *error = NULL;
+    int was_mounted = v->mounted;
+    if (was_mounted && strcmp(v->mount, "/") == 0) {
+        error = "The Recovery volume cannot be unmounted.";
+    } else if (was_mounted) {
+        if (unmount(v->mount, 0) < 0)
+            error = strerror(errno);
+        else if (strcmp(v->mount, target) == 0)
+            rmdir(target);
+    } else if (v->type != DU_NODE_VOLUME || !v->is_hfs) {
+        error = "Select a partition with an HFS+ filesystem.";
+    } else if (mkdir("/Volumes", 0755) < 0 && errno != EEXIST) {
+        error = strerror(errno);
+    } else if (mkdir(target, 0755) < 0) {
+        error = strerror(errno);
+    } else {
+        char source[40];
+        snprintf(source, sizeof source, "/dev/%s", device);
+        struct hfs_mount_args args = { .fspec = source, .hfs_uid = (uid_t)-1,
+            .hfs_gid = (gid_t)-1, .hfs_mask = (mode_t)-1, .hfs_encoding = (uint32_t)-1 };
+        if (mount("hfs", target, MNT_RDONLY, &args) < 0) {
+            error = strerror(errno);
+            rmdir(target);
+        }
+    }
+
+    if (error) {
+        snprintf(s->status_str, sizeof s->status_str, "%s", error);
+    } else {
+        du_refresh_storage(s);
+        snprintf(s->status_str, sizeof s->status_str, "%s %s.", device,
+                 was_mounted ? "unmounted" : "mounted read-only");
+    }
+    s->status_ttl = DU_STATUS_TTL;
+}
+
 /* --- Click Event Handling --- */
 int du_click_state(DUState *s, int x, int y, int w, int h)
 {
@@ -983,115 +1047,23 @@ int du_click_state(DUState *s, int x, int y, int w, int h)
         return DU_ACT_NONE;
     }
 
-    /* Toolbar Actions */
-    if (hit == DU_HIT_TOOL_FA) {
-        s->sheet = DU_SHEET_FIRST_AID;
-        s->fa_stage = 0;
+    if (hit == DU_HIT_VIEWMENU_RESCAN) {
+        du_refresh_storage(s);
+        s->view_menu = 0;
         return DU_ACT_NONE;
     }
-    if (hit == DU_HIT_TOOL_PARTITION) {
-        s->sheet = DU_SHEET_PARTITION;
-        s->field = 0;
-        snprintf(s->edit_name, sizeof s->edit_name, "darwinOS");
-        snprintf(s->edit_size, sizeof s->edit_size, "24");
-        return DU_ACT_NONE;
-    }
-    if (hit == DU_HIT_TOOL_ERASE) {
-        s->sheet = DU_SHEET_ERASE;
-        s->field = 0;
-        strncpy(s->edit_name, s->vol[s->selected].name, sizeof(s->edit_name) - 1);
-        s->edit_name[sizeof(s->edit_name) - 1] = 0;
-        return DU_ACT_NONE;
-    }
-    if (hit == DU_HIT_TOOL_RESTORE) {
-        s->status = DU_STATUS_MOUNTED;
-        s->status_ttl = DU_STATUS_TTL;
-        snprintf(s->status_str, sizeof s->status_str, "Restore completed \xe2\x80\x94 “%s” was restored from base snapshot.", s->vol[s->selected].name);
-        return DU_ACT_NONE;
-    }
-    if (hit == DU_HIT_TOOL_MOUNT) {
-        DUVolume *v = &s->vol[s->selected];
-        if (!v->mounted) {
-            char devpath[64];
-            snprintf(devpath, sizeof devpath, "/dev/%s", v->device);
-            char mntpt[128];
-            snprintf(mntpt, sizeof mntpt, "/Volumes/%s", v->name);
-            mkdir("/Volumes", 0755);
-            mkdir(mntpt, 0755);
 
-            struct { char *fspec; } margs;
-            margs.fspec = devpath;
-            int rc = mount("hfs", mntpt, 0, &margs);
-            if (rc == 0 || rc == EBUSY) {
-                v->mounted = 1;
-                snprintf(v->mount, sizeof v->mount, "%s", mntpt);
-                s->status = DU_STATUS_MOUNTED;
-                s->status_ttl = DU_STATUS_TTL;
-                snprintf(s->status_str, sizeof s->status_str, "“%s” mounted at %s.", v->name, mntpt);
-            } else {
-                s->status = DU_STATUS_UNMOUNTED;
-                s->status_ttl = DU_STATUS_TTL;
-                snprintf(s->status_str, sizeof s->status_str, "Mount failed (errno %d).", rc);
-            }
-        } else {
-            if (strcmp(v->mount, "/") != 0) {
-                int rc = unmount(v->mount, 0);
-                if (rc == 0) {
-                    v->mounted = 0;
-                    snprintf(v->mount, sizeof v->mount, "Not Mounted");
-                    s->status = DU_STATUS_UNMOUNTED;
-                    s->status_ttl = DU_STATUS_TTL;
-                    snprintf(s->status_str, sizeof s->status_str, "“%s” unmounted.", v->name);
-                } else {
-                    s->status = DU_STATUS_MOUNTED;
-                    s->status_ttl = DU_STATUS_TTL;
-                    snprintf(s->status_str, sizeof s->status_str, "Unmount failed (errno %d).", rc);
-                }
-            } else {
-                s->status = DU_STATUS_MOUNTED;
-                s->status_ttl = DU_STATUS_TTL;
-                snprintf(s->status_str, sizeof s->status_str, "Cannot unmount root system volume.");
-            }
-        }
-        return DU_ACT_NONE;
-    }
-    if (hit == DU_HIT_TOOL_INFO) {
+    if (hit == DU_HIT_TOOL_MOUNT && s->selected >= 0 && s->selected < s->count) {
+        du_toggle_mount(s);
+    } else if (hit >= DU_HIT_TOOL_FA && hit <= DU_HIT_TOOL_RESTORE) {
+        snprintf(s->alert_title, sizeof s->alert_title, "%s", TOOLS[hit - DU_HIT_TOOL_FIRST].label);
+        snprintf(s->alert_msg, sizeof s->alert_msg, "This operation is unavailable in Recovery.");
+        s->sheet = DU_SHEET_ALERT;
+    } else if (hit == DU_HIT_TOOL_INFO) {
         s->info = !s->info;
-        return DU_ACT_NONE;
-    }
-
-    /* Sheet Controls */
-    if (hit == DU_HIT_SHEET_CANCEL) {
+    } else if (hit == DU_HIT_SHEET_OK || hit == DU_HIT_SHEET_CANCEL) {
         s->sheet = DU_SHEET_NONE;
-        return DU_ACT_NONE;
     }
-    if (hit == DU_HIT_SHEET_OK) {
-        if (s->sheet == DU_SHEET_ERASE) {
-            const char *vname = s->edit_name[0] ? s->edit_name : "darwinOS";
-            const char *vfs = du_format_name(s->fmt);
-            strncpy(s->vol[s->selected].name, vname, sizeof(s->vol[s->selected].name) - 1);
-            strncpy(s->vol[s->selected].fs, vfs, sizeof(s->vol[s->selected].fs) - 1);
-            s->status = DU_STATUS_ERASED;
-            s->status_ttl = DU_STATUS_TTL;
-            snprintf(s->status_str, sizeof s->status_str, "“%s” was erased and formatted as %s.", vname, vfs);
-        } else if (s->sheet == DU_SHEET_FIRST_AID) {
-            s->status = DU_STATUS_VERIFIED;
-            s->status_ttl = DU_STATUS_TTL;
-            snprintf(s->status_str, sizeof s->status_str, "First Aid succeeded on “%s”. File system is verified.", s->vol[s->selected].name);
-        } else if (s->sheet == DU_SHEET_PARTITION) {
-            s->status = DU_STATUS_PARTITIONED;
-            s->status_ttl = DU_STATUS_TTL;
-            snprintf(s->status_str, sizeof s->status_str, "Partition applied: “%s” (APFS).", s->edit_name[0] ? s->edit_name : "darwinOS");
-        }
-        s->sheet = DU_SHEET_NONE;
-        return DU_ACT_NONE;
-    }
-    if (hit == DU_HIT_SHEET_FIELD_0) { s->field = 0; s->caret = 1; return DU_ACT_NONE; }
-    if (hit == DU_HIT_SHEET_FIELD_1) {
-        s->fmt = (s->fmt + 1) % DU_FMT_COUNT;
-        return DU_ACT_NONE;
-    }
-    if (hit == DU_HIT_SHEET_FIELD_2) { s->field = 2; s->caret = 1; return DU_ACT_NONE; }
 
     return DU_ACT_NONE;
 }
@@ -1113,149 +1085,170 @@ int du_sheet_key(DUState *s, char ch)
     return 0;
 }
 
-int du_key_state(DUState *s, int key) { return 0; }
+int du_key_state(DUState *s, int key)
+{
+    if (s->sheet == DU_SHEET_ALERT && (key == 27 || key == '\n')) {
+        s->sheet = DU_SHEET_NONE;
+        return 1;
+    }
+    return du_sheet_key(s, (char)key);
+}
 
 int du_tick(DUState *s)
 {
-    if (s->status_ttl > 0) s->status_ttl--;
+    int expired = s->status_ttl > 0 && --s->status_ttl == 0;
     s->caret_ticks++;
     if (s->caret_ticks >= DU_CARET_TICKS) {
         s->caret = !s->caret;
         s->caret_ticks = 0;
     }
-    return 0;
+    return expired;
 }
 
-/* --- Real Storage Probe for DarwinOS 26 Recovery --- */
-void du_probe_real_storage(DUState *s)
+static int
+read_disk_name(const char *name, unsigned long *disk, unsigned long *slice)
 {
-    memset(s, 0, sizeof(*s));
-    s->sidebar = 1;
-    s->view_mode = DU_VIEW_ALL_DEVICES;
-    s->selected = 3; /* Default: target darwinOS volume */
-    s->count = 0;
+    char *end;
+    if (strncmp(name, "disk", 4) != 0 || name[4] < '0' || name[4] > '9')
+        return 0;
+    *disk = strtoul(name + 4, &end, 10);
+    *slice = 0;
+    if (*end == 's' && end[1] >= '0' && end[1] <= '9')
+        *slice = strtoul(end + 1, &end, 10);
+    return *end == '\0';
+}
 
-    /* Query real mounted filesystems via getmntinfo */
-    struct statfs *mntbuf = NULL;
-    int mntcount = getmntinfo(&mntbuf, MNT_NOWAIT);
-    float root_cap = 2.50f, root_used = 0.55f, root_free = 1.95f;
-    int is_root_mounted = 1;
-    int is_target_mounted = 0;
+static int
+compare_devices(const void *left, const void *right)
+{
+    const DUVolume *a = left, *b = right;
+    unsigned long ad, as, bd, bs;
+    read_disk_name(a->device, &ad, &as);
+    read_disk_name(b->device, &bd, &bs);
+    if (ad != bd)
+        return ad < bd ? -1 : 1;
+    return as < bs ? -1 : as != bs;
+}
 
-    for (int i = 0; i < mntcount; i++) {
-        if (strcmp(mntbuf[i].f_mntonname, "/") == 0) {
-            uint64_t total = (uint64_t)mntbuf[i].f_blocks * (uint64_t)mntbuf[i].f_bsize;
-            uint64_t free_b = (uint64_t)mntbuf[i].f_bfree * (uint64_t)mntbuf[i].f_bsize;
-            if (total > 0) {
-                root_cap = (float)((double)total / (1024.0 * 1024.0 * 1024.0));
-                root_free = (float)((double)free_b / (1024.0 * 1024.0 * 1024.0));
-                root_used = root_cap - root_free;
-                if (root_used < 0.01f) root_used = 0.05f;
+static void
+probe_disk(DUVolume *v)
+{
+    char path[40];
+    snprintf(path, sizeof path, "/dev/r%s", v->device);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return;
+
+    uint32_t block_size;
+    uint64_t blocks;
+    if (ioctl(fd, DKIOCGETBLOCKSIZE, &block_size) == 0) {
+        if (ioctl(fd, DKIOCGETBLOCKCOUNT, &blocks) == 0)
+            v->cap_gb = (double)blocks * block_size / (1024.0 * 1024.0 * 1024.0);
+        uint8_t header[4096];
+        if (v->type == DU_NODE_VOLUME && block_size >= 512 && block_size <= sizeof header &&
+            pread(fd, header, block_size, 1024 / block_size * block_size) == block_size) {
+            size_t offset = 1024 % block_size;
+            if (header[offset] == 'H' && (header[offset + 1] == '+' || header[offset + 1] == 'X')) {
+                v->is_hfs = 1;
+                snprintf(v->fs, sizeof v->fs, "HFS+");
             }
-            is_root_mounted = 1;
-        } else if (strcmp(mntbuf[i].f_mntonname, "/Volumes/darwinOS") == 0) {
-            is_target_mounted = 1;
         }
     }
+    close(fd);
+}
 
-    /* 0. Internal Physical Hard Disk (disk0, 8.0 GB) */
-    DUVolume *v0 = &s->vol[s->count++];
-    strncpy(v0->name, "QEMU HARDDISK Media", sizeof(v0->name) - 1);
-    strncpy(v0->kind, "SATA AHCI Internal Physical Disk", sizeof(v0->kind) - 1);
-    strncpy(v0->fs, "GUID Partition Map (GPT)", sizeof(v0->fs) - 1);
-    strncpy(v0->device, "disk0", sizeof(v0->device) - 1);
-    strncpy(v0->mount, "Not Mounted", sizeof(v0->mount) - 1);
-    strncpy(v0->owners, "Disabled", sizeof(v0->owners) - 1);
-    strncpy(v0->connection, "SATA", sizeof(v0->connection) - 1);
-    v0->cap_gb = 8.00f;
-    v0->used_gb = 7.50f;
-    v0->other_gb = 0.0f;
-    v0->type = DU_NODE_DISK;
-    v0->indent = 0;
-    v0->has_children = 1;
-    v0->expanded = 1;
-    v0->mounted = 1;
+void du_refresh_storage(DUState *s)
+{
+    char selection[sizeof s->vol[0].device] = "";
+    if (s->selected >= 0 && s->selected < s->count)
+        snprintf(selection, sizeof selection, "%s", s->vol[s->selected].device);
+    s->count = 0;
+    s->selected = -1;
 
-    /* 1. EFI System Partition (disk0s1, 512 MB) */
-    DUVolume *v1 = &s->vol[s->count++];
-    strncpy(v1->name, "EFI System Partition", sizeof(v1->name) - 1);
-    strncpy(v1->kind, "EFI System Partition • FAT32", sizeof(v1->kind) - 1);
-    strncpy(v1->fs, "MS-DOS (FAT32)", sizeof(v1->fs) - 1);
-    strncpy(v1->device, "disk0s1", sizeof(v1->device) - 1);
-    strncpy(v1->mount, "Not Mounted", sizeof(v1->mount) - 1);
-    strncpy(v1->owners, "Disabled", sizeof(v1->owners) - 1);
-    strncpy(v1->connection, "SATA", sizeof(v1->connection) - 1);
-    v1->cap_gb = 0.51f;
-    v1->used_gb = 0.08f;
-    v1->other_gb = 0.0f;
-    v1->type = DU_NODE_VOLUME;
-    v1->indent = 1;
-    v1->has_children = 0;
-    v1->mounted = 0;
+    char dev_path[] = "/dev";
+    char *paths[] = {dev_path, NULL};
+    FTS *dev = fts_open(paths, FTS_PHYSICAL | FTS_NOCHDIR, NULL);
+    if (dev == NULL)
+        return;
 
-    /* 2. Recovery BaseSystem Volume (disk0s2, 2.5 GB, Mounted on /) */
-    DUVolume *v2 = &s->vol[s->count++];
-    strncpy(v2->name, "darwinOS BaseSystem", sizeof(v2->name) - 1);
-    strncpy(v2->kind, "Apple HFS+ Recovery System Volume", sizeof(v2->kind) - 1);
-    strncpy(v2->fs, "Mac OS Extended (Journaled)", sizeof(v2->fs) - 1);
-    strncpy(v2->device, "disk0s2", sizeof(v2->device) - 1);
-    strncpy(v2->mount, "/", sizeof(v2->mount) - 1);
-    strncpy(v2->owners, "Disabled", sizeof(v2->owners) - 1);
-    strncpy(v2->connection, "SATA", sizeof(v2->connection) - 1);
-    v2->cap_gb = root_cap;
-    v2->used_gb = root_used;
-    v2->other_gb = 0.0f;
-    v2->type = DU_NODE_VOLUME;
-    v2->indent = 1;
-    v2->has_children = 0;
-    v2->mounted = is_root_mounted;
+    FTSENT *entry = fts_read(dev) ? fts_children(dev, 0) : NULL;
+    for (; s->count < DU_MAX_VOL && entry; entry = entry->fts_link) {
+        unsigned long disk, slice;
+        if (entry->fts_statp == NULL || !S_ISBLK(entry->fts_statp->st_mode) ||
+            entry->fts_namelen >= sizeof s->vol[0].device ||
+            !read_disk_name(entry->fts_name, &disk, &slice))
+            continue;
+        DUVolume *v = &s->vol[s->count++];
+        memset(v, 0, sizeof *v);
+        v->type = slice == 0 ? DU_NODE_DISK : DU_NODE_VOLUME;
+        v->expanded = 1;
+        snprintf(v->device, sizeof v->device, "%s", entry->fts_name);
+        snprintf(v->name, sizeof v->name, "%s", entry->fts_name);
+        snprintf(v->kind, sizeof v->kind, "%s", slice ? "Partition" : "Whole Disk");
+        snprintf(v->fs, sizeof v->fs, "--");
+        snprintf(v->owners, sizeof v->owners, "--");
+        snprintf(v->connection, sizeof v->connection, "--");
+        snprintf(v->mount, sizeof v->mount, "Not Mounted");
+        probe_disk(v);
+    }
+    fts_close(dev);
+    qsort(s->vol, s->count, sizeof s->vol[0], compare_devices);
 
-    /* 3. Target Installed System Volume (disk0s3, 5.0 GB) */
-    DUVolume *v3 = &s->vol[s->count++];
-    strncpy(v3->name, "darwinOS", sizeof(v3->name) - 1);
-    strncpy(v3->kind, "Apple HFS+ System Volume (Installation Target)", sizeof(v3->kind) - 1);
-    strncpy(v3->fs, "Mac OS Extended (Journaled)", sizeof(v3->fs) - 1);
-    strncpy(v3->device, "disk0s3", sizeof(v3->device) - 1);
-    strncpy(v3->mount, is_target_mounted ? "/Volumes/darwinOS" : "Not Mounted", sizeof(v3->mount) - 1);
-    strncpy(v3->owners, "Enabled", sizeof(v3->owners) - 1);
-    strncpy(v3->connection, "SATA", sizeof(v3->connection) - 1);
-    v3->cap_gb = 5.00f;
-    v3->used_gb = 0.05f;
-    v3->other_gb = 0.0f;
-    v3->type = DU_NODE_VOLUME;
-    v3->indent = 1;
-    v3->has_children = 0;
-    v3->mounted = is_target_mounted;
-
-    /* 4. Optical / Recovery CD-ROM Image (disk1) */
-    DUVolume *v4 = &s->vol[s->count++];
-    strncpy(v4->name, "Install darwinOS Recovery Media", sizeof(v4->name) - 1);
-    strncpy(v4->kind, "CD-ROM / Optical Disc Image", sizeof(v4->kind) - 1);
-    strncpy(v4->fs, "ISO 9660 / UDF", sizeof(v4->fs) - 1);
-    strncpy(v4->device, "disk1", sizeof(v4->device) - 1);
-    strncpy(v4->mount, "Not Mounted", sizeof(v4->mount) - 1);
-    strncpy(v4->owners, "Disabled", sizeof(v4->owners) - 1);
-    strncpy(v4->connection, "ATAPI", sizeof(v4->connection) - 1);
-    v4->cap_gb = 0.15f;
-    v4->used_gb = 0.15f;
-    v4->other_gb = 0.0f;
-    v4->type = DU_NODE_IMAGE;
-    v4->indent = 0;
-    v4->has_children = 0;
-    v4->mounted = 1;
-
-    /* Partition default slices */
-    s->slice_count = 2;
-    strncpy(s->slices[0].name, "darwinOS", sizeof(s->slices[0].name) - 1);
-    s->slices[0].size_gb = 5.0f;
-    s->slices[0].color = su_rgba(10, 132, 255, 255);
-
-    strncpy(s->slices[1].name, "Free Space", sizeof(s->slices[1].name) - 1);
-    s->slices[1].size_gb = 3.0f;
-    s->slices[1].color = su_rgba(60, 60, 65, 255);
+    struct statfs *mounts;
+    int nmounts = getmntinfo(&mounts, MNT_NOWAIT);
+    int parent = -1, root = -1;
+    unsigned long parent_disk = 0;
+    for (int i = 0; i < s->count; i++) {
+        DUVolume *v = &s->vol[i];
+        unsigned long disk, slice;
+        read_disk_name(v->device, &disk, &slice);
+        if (slice == 0) {
+            parent = i;
+            parent_disk = disk;
+        } else if (parent >= 0 && disk == parent_disk) {
+            v->indent = 1;
+            s->vol[parent].has_children = 1;
+        }
+        char path[40];
+        struct stat device;
+        snprintf(path, sizeof path, "/dev/%s", v->device);
+        int has_device = stat(path, &device) == 0 && S_ISBLK(device.st_mode);
+        for (int j = 0; j < nmounts; j++) {
+            const struct statfs *m = &mounts[j];
+            const char *from = m->f_mntfromname;
+            if (strncmp(from, "/dev/", 5) == 0)
+                from += 5;
+            /* HFS sets the first fsid word to the block device number.
+               The kernel's root mount may have no source path. */
+            int same_hfs_device = has_device && strcmp(m->f_fstypename, "hfs") == 0 &&
+                (dev_t)m->f_fsid.val[0] == device.st_rdev;
+            if (strcmp(from, v->device) != 0 && !same_hfs_device)
+                continue;
+            v->mounted = 1;
+            v->read_only = (m->f_flags & MNT_RDONLY) != 0;
+            snprintf(v->fs, sizeof v->fs, "%s", m->f_fstypename);
+            v->is_hfs = strcmp(m->f_fstypename, "hfs") == 0;
+            snprintf(v->mount, sizeof v->mount, "%s", m->f_mntonname);
+            double gib_per_block = m->f_bsize / (1024.0 * 1024.0 * 1024.0);
+            v->cap_gb = m->f_blocks * gib_per_block;
+            v->used_gb = (m->f_blocks - m->f_bfree) * gib_per_block;
+            if (strcmp(m->f_mntonname, "/") == 0) {
+                root = i;
+                snprintf(v->name, sizeof v->name, "Recovery (%s)", v->device);
+            }
+            break;
+        }
+        if (strcmp(v->device, selection) == 0)
+            s->selected = i;
+    }
+    if (s->selected < 0 && s->count > 0)
+        s->selected = root < 0 ? 0 : root;
 }
 
 void du_state_init(DUState *s)
 {
-    du_probe_real_storage(s);
+    memset(s, 0, sizeof *s);
+    s->sidebar = 1;
+    s->view_mode = DU_VIEW_ALL_DEVICES;
+    du_refresh_storage(s);
 }

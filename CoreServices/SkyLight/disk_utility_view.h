@@ -6,6 +6,7 @@
 #define DISK_UTILITY_VIEW_H
 
 #include <stdint.h>
+#include <sys/param.h>
 #include <string.h>
 
 #define DISK_UTILITY_W 920
@@ -27,7 +28,7 @@ typedef struct {
     char  kind[64];           /* "APFS Volume Group • APFS (Encrypted)", "Physical Disk" */
     char  fs[48];             /* "APFS", "APFS (Encrypted)", "Mac OS Extended (Journaled)" */
     char  device[24];         /* "disk0", "disk0s2", "disk2s1" */
-    char  mount[64];          /* "/", "/System/Volumes/Data", "Not Mounted" */
+    char  mount[MAXPATHLEN];  /* "/", "/Volumes/disk1s1", "Not Mounted" */
     char  snapshot_name[64];  /* "com.apple.os.update-4DBE2E89..." */
     char  snapshot_uuid[48];  /* "2404D211-8422-4302-B839-F5A93D0E8112" */
     char  owners[24];         /* "Disabled" / "Enabled" */
@@ -37,6 +38,8 @@ typedef struct {
     float other_gb;
     int   shared_vols;
     int   mounted;
+    int   read_only;
+    int   is_hfs;
     DUNodeType type;
     int   indent;             /* 0 = root, 1 = container, 2 = volgroup, 3 = volume */
     int   is_category;        /* 0 = normal item, 1 = "Internal", 2 = "External", 3 = "Disk Images" */
@@ -184,11 +187,13 @@ enum {
     DU_HIT_VIEWMENU_SIDEBAR,
     DU_HIT_VIEWMENU_ALL,
     DU_HIT_VIEWMENU_VOLUMES,
+    DU_HIT_VIEWMENU_RESCAN,
     
     DU_HIT_TITLEBAR
 };
 
 void du_state_init(DUState *s);
+void du_refresh_storage(DUState *s);
 void du_render_state_buf(uint32_t *px, int w, int h, int stride, const DUState *s);
 int  du_hit_state(const DUState *s, int x, int y, int w, int h);
 int  du_click_state(DUState *s, int x, int y, int w, int h);

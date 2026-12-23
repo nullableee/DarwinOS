@@ -1,0 +1,218 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 91c4f6b..d29d4de 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -118,12 +118,19 @@ add_custom_command(
+           -lefi
+           -T ${GNU_EFI_LDS}
+           $<$<BOOL:${LIBGCC_FILE}>:${LIBGCC_FILE}>
+-  DEPENDS loader_objs
++  DEPENDS loader_objs $<TARGET_OBJECTS:loader_objs>
+   VERBATIM
+ )
+ 
++if(ARCH STREQUAL "x86_64")
++  set(EFI_FORMAT -O pei-x86-64 --subsystem efi-app)
++else()
++  set(EFI_FORMAT --target=efi-app-${ARCH})
++endif()
++
+ add_custom_command(
+   OUTPUT xnu-loader.efi
++  COMMAND_EXPAND_LISTS
+   COMMAND ${CMAKE_OBJCOPY}
+           -j .text
+           -j .sdata
+@@ -134,7 +141,7 @@ add_custom_command(
+           -j .rel
+           -j .rela
+           -j .reloc
+-          --target=efi-app-${ARCH}
++          ${EFI_FORMAT}
+           xnu-loader.so xnu-loader.efi
+   DEPENDS xnu-loader.so
+   VERBATIM
+diff --git a/include/common.h b/include/common.h
+index 8169255..3a9ac0a 100644
+--- a/include/common.h
++++ b/include/common.h
+@@ -12,20 +12,20 @@
+ /*
+  * Boot-info block layout (physical addresses).
+  *
+- * The kernel image lands at [0x100000, ~0x1779000); this block sits above it.
++ * The kernel image lands at [0x100000, ~0x3d9c000); this block sits above it.
+  * Runtime-services VAs are packed above it (see boot.c SVAM) starting at
+  * XNU_RT_VA_BASE; ksize is inflated so physfree covers everything.
+  *
+  * Layout (phys):
+- *   [0x100000, ~0x1b02000)   kernel image (fileset KC extends this far)
+- *   [0x2800000, 0x2820000)   boot-info block (boot_args/tables/DT/memmap)
+- *   [0x3200000, va_cursor)   runtime-services VA pack; physfree = round_up(va_cursor)
++ *   [0x100000, ~0x3d9c000)   kernel image with embedded userspace
++ *   [0x4800000, 0x4820000)   boot-info block (boot_args/tables/DT/memmap)
++ *   [0x5200000, va_cursor)   runtime-services VA pack; physfree = round_up(va_cursor)
+  */
+ #if defined(__aarch64__)
+ extern EFI_PHYSICAL_ADDRESS g_xnu_bootinfo_base;
+ #define XNU_BOOTINFO_BASE       g_xnu_bootinfo_base
+ #else
+-#define XNU_BOOTINFO_BASE       0x2800000ULL   /* 2MB-aligned, above KC image  */
++#define XNU_BOOTINFO_BASE       0x4800000ULL   /* 2MB-aligned, above KC image  */
+ #endif
+ /* XNU maps [physBase, topOfKernelData) as a unit and its arm64 pmap uses a
+  * 16KB granule, so both boundaries must be 16KB-aligned.  physBase already is;
+@@ -46,7 +46,7 @@ extern EFI_PHYSICAL_ADDRESS g_xnu_bootinfo_base;
+ #define XNU_TRUSTCACHE_PHYS     (XNU_BOOTINFO_BASE + 0x05000) /* 1 page       */
+ #define XNU_MEMMAP_PHYS         (XNU_BOOTINFO_BASE + 0x10000) /* up to 16 pg  */
+ #define XNU_BOOTINFO_END        (XNU_BOOTINFO_BASE + 0x20000) /* 128KB block  */
+-#define XNU_RT_VA_BASE          0x3200000ULL   /* runtime-services VA pack base */
++#define XNU_RT_VA_BASE          0x5200000ULL   /* runtime-services VA pack base */
+ 
+ /*
+  * GNU-EFI 4.x marks CopyMem_1 and SetMem as EFIAPI (__attribute__((ms_abi))),
+diff --git a/src/devtree.c b/src/devtree.c
+index b6dd77a..1c95a31 100644
+--- a/src/devtree.c
++++ b/src/devtree.c
+@@ -1350,6 +1350,26 @@ EFI_STATUS dt_build(
+   dt_prop_str(ctx, root, "model", "ACPI");
+   dt_add_child(ctx, root, chosen);
+ 
++#if defined(CONFIG_x86_64)
++  /* ravynOS's ACPIPlatformExpert reads the RSDP from /ACPI. */
++  UINT64 rsdp = 0;
++  for (UINTN i = 0; i < ctx->st->NumberOfTableEntries; i++) {
++    EFI_CONFIGURATION_TABLE *entry = &ctx->st->ConfigurationTable[i];
++    if (CompareMem(&entry->VendorGuid, &acpi20_guid, sizeof(EFI_GUID)) == 0) {
++      rsdp = (UINT64)(UINTN)entry->VendorTable;
++      break;
++    }
++    if (CompareMem(&entry->VendorGuid, &acpi_guid, sizeof(EFI_GUID)) == 0)
++      rsdp = (UINT64)(UINTN)entry->VendorTable;
++  }
++  if (rsdp != 0) {
++    DeviceTreeNode *acpi = dt_create_node(ctx);
++    dt_prop_str(ctx, acpi, "name", "ACPI");
++    dt_prop(ctx, acpi, "RSDP", &rsdp, sizeof(rsdp));
++    dt_add_child(ctx, root, acpi);
++  }
++#endif
++
+   /* XNU's IODTPlatformExpert requires the standard NVRAM options node. */
+   {
+     DeviceTreeNode *options = dt_create_node(ctx);
+diff --git a/src/jump.S b/src/jump.S
+index d3bbcc1..3f44126 100644
+--- a/src/jump.S
++++ b/src/jump.S
+@@ -118,34 +118,11 @@ jump_to_xnu:
+     and $~0xF, %rsp
+     xor %rbp, %rbp
+ 
+-    /*
+-     * Build the 10-byte GDTR on the stack at runtime.
+-     * This avoids any absolute relocation against .data:
+-     *   [0..1]  limit  = gdt_end - gdt - 1
+-     *   [2..9]  base   = &gdt  (filled via RIP-relative lea)
+-     */
+-    sub $16, %rsp /* keep 16-byte alignment */
+-    movw $(gdt_end - gdt - 1), 0(%rsp)
+-    lea gdt(%rip), %rax
+-    mov %rax, 2(%rsp)
+-    lgdt 0(%rsp)
+-    add $16, %rsp
+-
+-    /* stash entry + boot_args in callee-saved regs before lretq */
+-    mov %rdi, %rbx /* entry_phys */
+-    mov %rsi, %rbp /* boot_args */
+-
+-    /* load 32-bit flat data segments in 64-bit mode so the descriptor
+-     * cache picks up base=0 from the GDT before the far jump.
+-     * In 64-bit mode this does not update GS_BASE MSR, that MSR is
+-     * cleared separately below so OVMF's value doesn't survive. */
+-    mov $0x10, %ax
+-    mov %ax, %ds
+-    mov %ax, %es
+-    mov %ax, %fs
+-    mov %ax, %gs
+-
+-    /* clear GS_BASE MSR, OVMF leaves a non-zero value */
++    /* DarwinOS _pstart expects EFI long mode and the boot args in EAX. */
++    mov %rdi, %rbx
++    mov %rsi, %rbp
++
++    /* Clear the firmware's GS bases before entering the kernel. */
+     xor %eax, %eax
+     xor %edx, %edx
+     mov $0xC0000101, %ecx
+@@ -153,55 +130,8 @@ jump_to_xnu:
+     mov $0xC0000102, %ecx
+     wrmsr
+ 
+-    /* far jump into 32-bit compat CS */
+-    pushq $0x08
+-    lea compat32(%rip), %rax
+-    pushq %rax
+-    lretq
+-
+-
+-.code32
+-compat32:
+-    /* set data segments now that we're in 32-bit mode (base comes from GDT) */
+-    mov $0x10, %ax
+-    mov %ax, %ds
+-    mov %ax, %es
+-    mov %ax, %fs
+-    mov %ax, %gs
+-    mov %ax, %ss
+-
+-    /* disable paging, matches Apple boot.efi trampoline */
+-    mov %cr0, %eax
+-    and $0x7fffffff, %eax
+-    mov %eax, %cr0
+-
+-    /* clear EFER.LME, exit long mode entirely */
+-    mov $0xC0000080, %ecx
+-    rdmsr
+-    and $0xfffffeff, %eax
+-    wrmsr
+-
+-    /* pipeline flush */
+-    jmp 1f
+-1:
+     mov %ebp, %eax
+-    jmp *%ebx
+-
+-.section .data
+-.align 8
+-
+-gdt:
+-    .quad 0 /* null descriptor  */
+-
+-    /* 0x08, 32-bit code */
+-    .word 0xffff, 0
+-    .byte 0, 0x9a, 0xcf, 0
+-
+-    /* 0x10, 32-bit data */
+-    .word 0xffff, 0
+-    .byte 0, 0x92, 0xcf, 0
+-
+-gdt_end:
++    jmp *%rbx
+ 
+ .section .note.GNU-stack,"",@progbits
+ 
+diff --git a/src/main.c b/src/main.c
+index 308ef16..ae74014 100644
+--- a/src/main.c
++++ b/src/main.c
+@@ -317,7 +317,7 @@ EFI_STATUS efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *st) {
+   }
+ 
+ #if !defined(__aarch64__)
+-  /* x86: the boot-info block lives at a fixed low address (0x2800000);
++  /* x86: the boot-info block lives at a fixed low address (0x4800000);
+    * reserve it before the staging allocation can land on it. On arm64 the
+    * block is carved out of the staging region itself, after it exists. */
+   status = ReserveBootInfoGuard(&ctx, &bootinfo_guard_base, &bootinfo_guard_pages);

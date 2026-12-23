@@ -10,6 +10,7 @@
 #include <sys/malloc.h>
 #include <sys/proc.h>
 #include <sys/errno.h>
+#include <sys/darwinos_fb.h>
 #include <sys/uio.h>
 #include <sys/vnode.h>
 #include <sys/mount.h>
@@ -21,6 +22,9 @@
 #include <mach/mach_vm.h>
 #include <mach/vm_prot.h>
 #include <mach/vm_param.h>
+#include <pexpert/pexpert.h>
+#include <vm/memory_types.h>
+#include <vm/vm_kern.h>
 
 extern struct vc_info vinfo;
 extern task_t current_task(void);
@@ -57,14 +61,165 @@ extern void delay(int usec);
 
 #define VIRTIO_PCI_CAP_COMMON_CFG 1
 #define VIRTIO_PCI_CAP_NOTIFY_CFG 2
-#define VIRTIO_PCI_CAP_ISR_CFG    3
-#define VIRTIO_PCI_CAP_DEVICE_CFG 4
-#define VIRTIO_PCI_CAP_PCI_CFG    5
-
 #define VIRTIO_STATUS_ACKNOWLEDGE 1
 #define VIRTIO_STATUS_DRIVER      2
-#define VIRTIO_STATUS_FEATURES_OK 8
 #define VIRTIO_STATUS_DRIVER_OK   4
+#define VIRTIO_STATUS_FEATURES_OK 8
+#define VIRTIO_STATUS_FAILED      128
+#define VIRTIO_F_VERSION_1_HI     1U
+#define VIRTIO_GPU_F_VIRGL        (1U << 0)
+#define VRING_DESC_F_NEXT         1
+#define VRING_DESC_F_WRITE        2
+#define VRING_AVAIL_F_NO_INTERRUPT 1
+#define VIRTIO_GPU_FLAG_FENCE 1
+#define VIRTIO_GPU_CMD_GET_DISPLAY_INFO 0x0100
+#define VIRTIO_GPU_CMD_RESOURCE_CREATE_2D 0x0101
+#define VIRTIO_GPU_CMD_SET_SCANOUT 0x0103
+#define VIRTIO_GPU_CMD_RESOURCE_FLUSH 0x0104
+#define VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D 0x0105
+#define VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING 0x0106
+#define VIRTIO_GPU_CMD_CTX_CREATE 0x0200
+#define VIRTIO_GPU_CMD_CTX_ATTACH_RESOURCE 0x0202
+#define VIRTIO_GPU_CMD_RESOURCE_CREATE_3D 0x0204
+#define VIRTIO_GPU_CMD_TRANSFER_TO_HOST_3D 0x0205
+#define VIRTIO_GPU_CMD_TRANSFER_FROM_HOST_3D 0x0206
+#define VIRTIO_GPU_CMD_SUBMIT_3D 0x0207
+#define VIRTIO_GPU_RESP_OK_NODATA 0x1100
+#define VIRTIO_GPU_RESP_OK_DISPLAY_INFO 0x1101
+#define VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM 2
+#define VIRTIO_GPU_RESOURCE_FLAG_Y_0_TOP 1U
+#define VIRTIO_GPU_MAX_SCANOUTS 16
+#define VIRTIO_GPU_TEST_WIDTH 640
+#define VIRTIO_GPU_TEST_HEIGHT 480
+#define VIRTIO_GPU_SCANOUT_RESOURCE 1
+
+/* VirGL wire constants from virgl_hw.h and virgl_protocol.h. */
+#define VIRGL_FORMAT_B8G8R8A8_UNORM 1U
+#define VIRGL_TEXTURE_2D 2U
+#define VIRGL_BIND_RENDER_TARGET (1U << 1)
+#define VIRGL_BIND_SAMPLER_VIEW (1U << 3)
+#define VIRGL_CCMD_BLIT 16U
+#define VIRGL_BLIT_WORDS 21U
+#define VIRGL_BLIT_RGBA 0x0fU
+/* A 1:1 linear BLIT uses the origin-aware FBO path rather than hosts
+ * whose glCopyImageSubData fast path ignores Y_0_TOP for partial boxes. */
+#define VIRGL_BLIT_LINEAR (1U << 8)
+#define VIRGL_TEST_EDGE 32U
+#define VIRGL_TEST_OVERLAY_START 5U /* non-centered: detect vertical reflection */
+#define VIRGL_TEST_OVERLAY_SIZE (VIRGL_TEST_EDGE / 2)
+#define VIRGL_TEST_CTX 1U
+#define VIRGL_TEST_BOTTOM 1U
+#define VIRGL_TEST_TOP 2U
+#define VIRGL_TEST_OUTPUT 3U
+#define VIRGL_TEST_ALPHA_TOP 4U
+#define VIRGL_TEST_ALPHA_OUTPUT 5U
+#define VIRGL_TEST_PAGES 5U
+#define VIRGL_TEST_BYTES (VIRGL_TEST_EDGE * VIRGL_TEST_EDGE * sizeof(uint32_t))
+#define VIRGL_LIVE_BASE 1U
+#define VIRGL_LIVE_CURSOR 2U
+#define VIRGL_LIVE_OUTPUT 3U
+#define VIRGL_LIVE_WINDOW 4U
+#define VIRGL_WINDOW_TEXTURE_W (2U * DARWINOS_FB_WINDOW_MAX_W)
+#define VIRGL_WINDOW_TEXTURE_H (2U * DARWINOS_FB_WINDOW_MAX_H)
+#define VIRGL_WINDOW_BYTES ((vm_size_t)VIRGL_WINDOW_TEXTURE_W * VIRGL_WINDOW_TEXTURE_H * sizeof(uint32_t))
+#define VIRGL_CURSOR_VIEW 17U
+#define VIRGL_WINDOW_VIEW 20U
+#define VIRGL_CURSOR_TEXTURE_EDGE (2U * DARWINOS_FB_CURSOR_EDGE)
+
+struct virtio_gpu_ctrl_hdr {
+	uint32_t type;
+	uint32_t flags;
+	uint64_t fence_id;
+	uint32_t ctx_id;
+	uint32_t padding;
+};
+
+struct virtio_gpu_rect {
+	uint32_t x, y, width, height;
+};
+
+struct virtio_gpu_display_info {
+	struct virtio_gpu_ctrl_hdr header;
+	struct {
+		struct virtio_gpu_rect rect;
+		uint32_t enabled, flags;
+	} scanout[VIRTIO_GPU_MAX_SCANOUTS];
+};
+
+struct virtio_gpu_create_2d {
+	struct virtio_gpu_ctrl_hdr header;
+	uint32_t resource, format, width, height;
+};
+
+struct virtio_gpu_attach_backing {
+	struct virtio_gpu_ctrl_hdr header;
+	uint32_t resource, num_entries;
+	uint64_t addr;
+	uint32_t length, padding;
+};
+
+struct virtio_gpu_set_scanout {
+	struct virtio_gpu_ctrl_hdr header;
+	struct virtio_gpu_rect rect;
+	uint32_t scanout, resource;
+};
+
+struct virtio_gpu_transfer_2d {
+	struct virtio_gpu_ctrl_hdr header;
+	struct virtio_gpu_rect rect;
+	uint64_t offset;
+	uint32_t resource, padding;
+};
+
+struct virtio_gpu_flush {
+	struct virtio_gpu_ctrl_hdr header;
+	struct virtio_gpu_rect rect;
+	uint32_t resource, padding;
+};
+
+struct virtio_gpu_ctx_create {
+	struct virtio_gpu_ctrl_hdr header;
+	uint32_t name_length, context_init;
+	char name[64];
+};
+
+struct virtio_gpu_ctx_resource {
+	struct virtio_gpu_ctrl_hdr header;
+	uint32_t resource, padding;
+};
+
+struct virtio_gpu_create_3d {
+	struct virtio_gpu_ctrl_hdr header;
+	uint32_t resource, target, format, bind, width, height, depth, array_size;
+	uint32_t last_level, samples, flags, padding;
+};
+
+struct virgl_box {
+	uint32_t x, y, z, width, height, depth;
+};
+
+struct virtio_gpu_transfer_3d {
+	struct virtio_gpu_ctrl_hdr header;
+	struct virgl_box box;
+	uint64_t offset;
+	uint32_t resource, level, stride, layer_stride;
+};
+
+struct virgl_blit_region {
+	uint32_t resource, level, format;
+	struct virgl_box box;
+};
+
+struct virgl_blit {
+	uint32_t command, flags, scissor_min, scissor_max;
+	struct virgl_blit_region dst, src;
+};
+
+struct virtio_gpu_submit_blits {
+	struct virtio_gpu_ctrl_hdr header;
+	uint32_t size, padding;
+	struct virgl_blit blits[2];
+};
 
 struct virtio_pci_common_cfg {
 	uint32_t device_feature_select;
@@ -112,35 +267,25 @@ struct vring_used {
 	struct vring_used_elem ring[64];
 } __attribute__((packed));
 
-/* Canonical macOS IOKit Structures */
-typedef struct {
-	uint32_t commandQueueSize;
-	uint32_t priority;
-} IOAccelCommandQueueArgs;
+#define VIRTIO_GPU_DESC_OFFSET     0
+#define VIRTIO_GPU_AVAIL_OFFSET 1024
+#define VIRTIO_GPU_USED_OFFSET  2048
+#define VIRTIO_GPU_REQ_OFFSET   3072
+#define VIRTIO_GPU_REPLY_OFFSET 3584
 
-typedef struct {
-	uint64_t size;
-	uint32_t options;
-	uint32_t resident;
-} IOAccelNewResourceArgs;
+_Static_assert(sizeof(struct virtio_gpu_submit_blits) <=
+    VIRTIO_GPU_REPLY_OFFSET - VIRTIO_GPU_REQ_OFFSET, "control request fits in DMA page");
+_Static_assert(VIRTIO_GPU_REPLY_OFFSET + sizeof(struct virtio_gpu_display_info) <= PAGE_SIZE,
+    "control response fits in DMA page");
+_Static_assert(sizeof(struct virgl_blit) == (VIRGL_BLIT_WORDS + 1) * sizeof(uint32_t), "VirGL BLIT wire size");
+_Static_assert(VIRGL_TEST_BYTES <= PAGE_SIZE, "VirGL test texture fits in one page");
 
-typedef struct {
-	mach_vm_address_t virtualAddress;
-	uint64_t physicalAddress;
-	uint64_t size;
-	uint32_t resourceID;
-} IOAccelResourceInfo;
-
-typedef struct {
-	uint32_t length;
-	uint32_t flags;
-	uint64_t fenceID;
-} IOAccelCommandBufferHeader;
-
-typedef struct {
-	uint64_t fenceID;
-	uint32_t status;
-} IOAccelKernelCommandSignalData;
+struct virtio_gpu_queue {
+	vm_offset_t page;
+	uint64_t phys;
+	uint16_t size;
+	volatile uint16_t *notify;
+};
 
 typedef struct {
 	uint32_t pci_vendor;
@@ -154,32 +299,31 @@ typedef struct {
 	uint32_t is_active;
 } IOAccelDeviceInfo;
 
+static IOAccelDeviceInfo g_ioaccel;
 static struct {
-	boolean_t initialized;
-	uint8_t   pci_bus;
-	uint8_t   pci_slot;
-	uint8_t   pci_func;
-	uint32_t  bar0_phys;
-	uint32_t  bar2_phys;
-	uint32_t  bar4_phys;
-	vm_offset_t bar4_virt;
+	struct virtio_gpu_queue queue;
+	volatile struct virtio_pci_common_cfg *common;
+	vm_offset_t pixels;
+	uint32_t width, height;
+	unsigned busy;
+	unsigned updates;
+	boolean_t failed;
+} g_virtio_fb;
 
-	volatile struct virtio_pci_common_cfg *common_cfg;
-	volatile uint16_t *notify_addr;
-	uint32_t notify_multiplier;
-
-	uint16_t q_size;
-	vm_offset_t vq_mem_virt;
-	uint64_t vq_mem_phys;
-	vm_offset_t dma_virt;
-	uint64_t dma_phys;
-	struct vring_desc *desc;
-	struct vring_avail *avail;
-	struct vring_used *used;
-	uint16_t last_used_idx;
-
-	uint32_t venus_supported;
-} g_ioaccel;
+static struct {
+	struct virtio_gpu_queue queue;
+	volatile struct virtio_pci_common_cfg *common;
+	vm_offset_t base, cursor, output, window;
+	struct virtio_gpu_rect last_window_rect;
+	int32_t last_window_x, last_window_y;
+	uint32_t texture_width, texture_height, texture_stride;
+	uint64_t texture_generation, texture_src;
+	boolean_t last_window, window_ready, window_reported;
+	uint32_t width, height;
+	int32_t last_x, last_y;
+	unsigned busy, frames;
+	boolean_t last_cursor, readback, failed;
+} g_virgl_fb;
 
 extern vm_offset_t io_map_spec(vm_map_offset_t phys_addr, vm_size_t size, unsigned int flags);
 extern kern_return_t kmem_alloc_contig(vm_map_t map, vm_offset_t *addrp, vm_size_t size,
@@ -293,297 +437,1131 @@ ps2_mouse_handle_byte(uint8_t b)
 	}
 }
 
-static void
-ps2_mouse_init(void)
+static uint64_t
+virtio_gpu_read_bar(uint8_t bus, uint8_t slot, unsigned bar)
 {
-	/* Drain any leftover keyboard/mouse data */
-	int drain = 100;
-	while ((inb(0x64) & 0x01) && --drain > 0) {
-		(void)inb(0x60);
-		delay(100);
+	if (bar >= 6) {
+		return 0;
 	}
 
-	/* 1. Enable Keyboard & Mouse Interfaces */
-	outb(0x64, 0xAE); /* Enable keyboard interface */
-	delay(500);
-	outb(0x64, 0xA8); /* Enable mouse aux port */
-	delay(500);
+	uint32_t lo = pci_read32(bus, slot, 0, 0x10 + bar * 4);
+	unsigned type = lo & 0x07;
+	if (type == 0) {
+		return lo & ~0x0fU;
+	}
+	if (type == 4 && bar < 5) {
+		uint32_t hi = pci_read32(bus, slot, 0, 0x14 + bar * 4);
+		return ((uint64_t)hi << 32) | (lo & ~0x0fU);
+	}
+	return 0;
+}
 
-	/* 2. Configure Controller Command Byte */
-	outb(0x64, 0x20); /* Get command byte */
-	delay(500);
-	uint8_t cb = inb(0x60);
-	cb |= 0x03;       /* Enable IRQ 1 (keyboard) and IRQ 12 (mouse) */
-	cb &= ~0x30;      /* Clear bits 4 & 5: Enable BOTH keyboard and mouse clocks */
-	cb |= 0x40;       /* Set bit 6: Translation enabled (Set 1 XT scancodes) */
-	outb(0x64, 0x60); /* Set command byte */
-	delay(500);
-	outb(0x60, cb);
-	delay(500);
+static boolean_t
+virtio_gpu_reset(volatile struct virtio_pci_common_cfg *common)
+{
+	common->device_status = 0;
+	for (unsigned retries = 0; retries < 1000; retries++) {
+		if (common->device_status == 0) {
+			return TRUE;
+		}
+		delay(50);
+	}
+	return FALSE;
+}
 
-	/* 3. Enable Keyboard Scanning */
-	outb(0x60, 0xF4);
-	delay(1000);
-	if (inb(0x64) & 0x01) (void)inb(0x60);
-
-	/* 4. Set mouse defaults (0xF6) */
-	outb(0x64, 0xD4);
-	delay(500);
-	outb(0x60, 0xF6);
-	delay(2000);
-	drain = 10;
-	while ((inb(0x64) & 0x01) && --drain > 0) {
-		(void)inb(0x60);
-		delay(100);
+static boolean_t
+virtio_gpu_request(const struct virtio_gpu_queue *queue, const void *message, uint32_t length,
+    uint32_t expected_type, uint32_t reply_length)
+{
+	struct vring_desc *desc = (struct vring_desc *)(queue->page + VIRTIO_GPU_DESC_OFFSET);
+	struct vring_avail *avail = (struct vring_avail *)(queue->page + VIRTIO_GPU_AVAIL_OFFSET);
+	volatile struct vring_used *used = (volatile struct vring_used *)(queue->page + VIRTIO_GPU_USED_OFFSET);
+	struct virtio_gpu_ctrl_hdr *request = (struct virtio_gpu_ctrl_hdr *)(queue->page + VIRTIO_GPU_REQ_OFFSET);
+	struct virtio_gpu_ctrl_hdr *reply = (struct virtio_gpu_ctrl_hdr *)(queue->page + VIRTIO_GPU_REPLY_OFFSET);
+	uint16_t index = avail->idx;
+	uint16_t next = index + 1;
+	unsigned slot = index % queue->size;
+	if (used->idx != index || length < sizeof(*request) ||
+	    length > VIRTIO_GPU_REPLY_OFFSET - VIRTIO_GPU_REQ_OFFSET ||
+	    reply_length < sizeof(*reply) || reply_length > PAGE_SIZE - VIRTIO_GPU_REPLY_OFFSET) {
+		return FALSE;
 	}
 
-	/* 5. Enable mouse data reporting (0xF4) */
-	outb(0x64, 0xD4);
-	delay(500);
-	outb(0x60, 0xF4);
-	delay(2000);
-	drain = 10;
-	while ((inb(0x64) & 0x01) && --drain > 0) {
-		(void)inb(0x60);
-		delay(100);
+	bcopy(message, request, length);
+	request->flags = VIRTIO_GPU_FLAG_FENCE;
+	request->fence_id = (uint64_t)index + 1;
+	bzero(reply, reply_length);
+	desc[0] = (struct vring_desc){ queue->phys + VIRTIO_GPU_REQ_OFFSET, length, VRING_DESC_F_NEXT, 1 };
+	desc[1] = (struct vring_desc){ queue->phys + VIRTIO_GPU_REPLY_OFFSET, reply_length, VRING_DESC_F_WRITE, 0 };
+	avail->ring[slot] = 0;
+	__sync_synchronize();
+	avail->idx = next;
+	__sync_synchronize();
+	*queue->notify = 0;
+
+	for (unsigned retries = 0; used->idx == index && retries < 5000; retries++) {
+		delay(50);
+	}
+	__sync_synchronize();
+	boolean_t complete = used->idx == next && used->ring[slot].id == 0;
+	uint32_t written = complete ? used->ring[slot].len : 0;
+	boolean_t ok = complete && written == reply_length && reply->type == expected_type &&
+	    (reply->flags & VIRTIO_GPU_FLAG_FENCE) && reply->fence_id == request->fence_id;
+	if (index < 8 || !ok) {
+		kprintf("IOAccelerator: command=0x%04x response=0x%04x used_idx=%u length=%u\n",
+		    request->type, complete ? reply->type : 0, used->idx, written);
+	}
+	return ok;
+}
+
+static void
+virtio_gpu_fill_test_pattern(vm_offset_t pixels)
+{
+	static const uint32_t colors[] = { 0x00e65252, 0x0038c87a, 0x004f83ee, 0x00f6cb56 };
+	uint32_t *buffer = (uint32_t *)pixels;
+	for (unsigned y = 0; y < VIRTIO_GPU_TEST_HEIGHT; y++) {
+		for (unsigned x = 0; x < VIRTIO_GPU_TEST_WIDTH; x++) {
+			unsigned quadrant = 2 * (y >= VIRTIO_GPU_TEST_HEIGHT / 2) + (x >= VIRTIO_GPU_TEST_WIDTH / 2);
+			buffer[y * VIRTIO_GPU_TEST_WIDTH + x] = ((x / 32 + y / 32) & 1) ?
+			    colors[quadrant] : (colors[quadrant] >> 1) & 0x007f7f7f;
+		}
+	}
+}
+
+static boolean_t
+virtio_gpu_create_scanout(const struct virtio_gpu_queue *queue, unsigned scanout, vm_offset_t pixels,
+    uint32_t width, uint32_t height)
+{
+	struct virtio_gpu_create_2d create = {
+		.header.type = VIRTIO_GPU_CMD_RESOURCE_CREATE_2D,
+		.resource = VIRTIO_GPU_SCANOUT_RESOURCE, .format = VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM,
+		.width = width, .height = height,
+	};
+	struct virtio_gpu_attach_backing attach = {
+		.header.type = VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING,
+		.resource = VIRTIO_GPU_SCANOUT_RESOURCE, .num_entries = 1,
+		.addr = kvtophys(pixels), .length = width * height * sizeof(uint32_t),
+	};
+	struct virtio_gpu_set_scanout set_scanout = {
+		.header.type = VIRTIO_GPU_CMD_SET_SCANOUT,
+		.rect = { .width = width, .height = height }, .scanout = scanout,
+		.resource = VIRTIO_GPU_SCANOUT_RESOURCE,
+	};
+	uint32_t response_size = sizeof(struct virtio_gpu_ctrl_hdr);
+	return virtio_gpu_request(queue, &create, sizeof(create), VIRTIO_GPU_RESP_OK_NODATA, response_size) &&
+	       virtio_gpu_request(queue, &attach, sizeof(attach), VIRTIO_GPU_RESP_OK_NODATA, response_size) &&
+	       virtio_gpu_request(queue, &set_scanout, sizeof(set_scanout), VIRTIO_GPU_RESP_OK_NODATA, response_size);
+}
+
+static boolean_t
+virtio_gpu_update(const struct virtio_gpu_queue *queue, struct virtio_gpu_rect rect, uint32_t pitch)
+{
+	struct virtio_gpu_transfer_2d transfer = {
+		.header.type = VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D,
+		.rect = rect, .resource = VIRTIO_GPU_SCANOUT_RESOURCE,
+		.offset = (uint64_t)rect.y * pitch + rect.x * sizeof(uint32_t),
+	};
+	struct virtio_gpu_flush flush = {
+		.header.type = VIRTIO_GPU_CMD_RESOURCE_FLUSH,
+		.rect = rect, .resource = VIRTIO_GPU_SCANOUT_RESOURCE,
+	};
+	uint32_t response_size = sizeof(struct virtio_gpu_ctrl_hdr);
+	return virtio_gpu_request(queue, &transfer, sizeof(transfer), VIRTIO_GPU_RESP_OK_NODATA, response_size) &&
+	       virtio_gpu_request(queue, &flush, sizeof(flush), VIRTIO_GPU_RESP_OK_NODATA, response_size);
+}
+
+static boolean_t
+virgl_create_resource(const struct virtio_gpu_queue *queue, uint32_t id, vm_offset_t pixels,
+    uint32_t width, uint32_t height)
+{
+	struct virtio_gpu_create_3d create = {
+		.header = { .type = VIRTIO_GPU_CMD_RESOURCE_CREATE_3D, .ctx_id = VIRGL_TEST_CTX },
+		.resource = id, .target = VIRGL_TEXTURE_2D, .format = VIRGL_FORMAT_B8G8R8A8_UNORM,
+		.bind = VIRGL_BIND_RENDER_TARGET | VIRGL_BIND_SAMPLER_VIEW,
+		.width = width, .height = height, .depth = 1, .array_size = 1,
+		.flags = VIRTIO_GPU_RESOURCE_FLAG_Y_0_TOP,
+	};
+	struct virtio_gpu_ctx_resource ctx_attach = {
+		.header = { .type = VIRTIO_GPU_CMD_CTX_ATTACH_RESOURCE, .ctx_id = VIRGL_TEST_CTX },
+		.resource = id,
+	};
+	struct virtio_gpu_attach_backing attach = {
+		.header.type = VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING,
+		.resource = id, .num_entries = 1, .addr = pixels ? kvtophys(pixels) : 0,
+		.length = width * height * sizeof(uint32_t),
+	};
+	return virtio_gpu_request(queue, &create, sizeof(create), VIRTIO_GPU_RESP_OK_NODATA, sizeof(create.header)) &&
+	       virtio_gpu_request(queue, &ctx_attach, sizeof(ctx_attach), VIRTIO_GPU_RESP_OK_NODATA, sizeof(ctx_attach.header)) &&
+	       (!pixels || virtio_gpu_request(queue, &attach, sizeof(attach), VIRTIO_GPU_RESP_OK_NODATA, sizeof(attach.header)));
+}
+
+static boolean_t
+virgl_transfer(const struct virtio_gpu_queue *queue, uint32_t resource, uint32_t type,
+    struct virtio_gpu_rect rect, uint32_t width, uint32_t height)
+{
+	uint32_t pitch = width * sizeof(uint32_t);
+	struct virtio_gpu_transfer_3d transfer = {
+		.header = { .type = type, .ctx_id = VIRGL_TEST_CTX },
+		.box = { .x = rect.x, .y = rect.y, .width = rect.width, .height = rect.height, .depth = 1 },
+		.offset = (uint64_t)rect.y * pitch + rect.x * sizeof(uint32_t),
+		.resource = resource, .stride = pitch, .layer_stride = pitch * height,
+	};
+	return virtio_gpu_request(queue, &transfer, sizeof(transfer), VIRTIO_GPU_RESP_OK_NODATA, sizeof(transfer.header));
+}
+
+static boolean_t
+virgl_test_resource(const struct virtio_gpu_queue *queue, uint32_t id, vm_offset_t pixels)
+{
+	return virgl_create_resource(queue, id, pixels, VIRGL_TEST_EDGE, VIRGL_TEST_EDGE);
+}
+
+static boolean_t
+virgl_test_transfer(const struct virtio_gpu_queue *queue, uint32_t resource, uint32_t type)
+{
+	struct virtio_gpu_rect rect = { .width = VIRGL_TEST_EDGE, .height = VIRGL_TEST_EDGE };
+	return virgl_transfer(queue, resource, type, rect, rect.width, rect.height);
+}
+
+#define VIRGL_CMD(command, object, count) ((command) | ((object) << 8) | ((count) << 16))
+#define VIRGL_CREATE(object, count) VIRGL_CMD(1, object, count)
+#define VIRGL_BIND(object) VIRGL_CMD(2, object, 1)
+
+enum {
+	VIRGL_OBJECT_BLEND = 1, VIRGL_OBJECT_RASTERIZER, VIRGL_OBJECT_DSA, VIRGL_OBJECT_SHADER,
+	VIRGL_OBJECT_VERTEX_ELEMENTS, VIRGL_OBJECT_SAMPLER_VIEW, VIRGL_OBJECT_SAMPLER_STATE,
+	VIRGL_OBJECT_SURFACE,
+};
+enum {
+	VIRGL_CCMD_SET_VIEWPORT = 4, VIRGL_CCMD_SET_FRAMEBUFFER = 5, VIRGL_CCMD_DRAW_VBO = 8,
+	VIRGL_CCMD_SET_SAMPLER_VIEWS = 10, VIRGL_CCMD_BIND_SAMPLER_STATES = 18, VIRGL_CCMD_BIND_SHADER = 31,
+};
+
+static boolean_t
+virgl_submit_words(const struct virtio_gpu_queue *queue, const uint32_t *words, size_t count)
+{
+	struct {
+		struct virtio_gpu_ctrl_hdr header;
+		uint32_t size, padding;
+		uint32_t words[120];
+	} submit = {
+		.header = { .type = VIRTIO_GPU_CMD_SUBMIT_3D, .ctx_id = VIRGL_TEST_CTX },
+		.size = count * sizeof(*words),
+	};
+	if (count > sizeof(submit.words) / sizeof(*submit.words)) {
+		return FALSE;
+	}
+	bcopy(words, submit.words, submit.size);
+	return virtio_gpu_request(queue, &submit, sizeof(submit.header) + 8 + submit.size,
+	    VIRTIO_GPU_RESP_OK_NODATA, sizeof(submit.header));
+}
+
+static boolean_t
+virgl_test_shader(const struct virtio_gpu_queue *queue, uint32_t handle, uint32_t stage, const char *text, uint32_t bytes)
+{
+	uint32_t words[120] = {0};
+	uint32_t dwords = (bytes + 3) / 4;
+	if (dwords + 6 > sizeof(words) / sizeof(*words)) {
+		return FALSE;
+	}
+	words[0] = VIRGL_CREATE(VIRGL_OBJECT_SHADER, 5 + dwords);
+	words[1] = handle;
+	words[2] = stage;
+	words[3] = bytes;
+	words[4] = 300;
+	bcopy(text, &words[6], bytes);
+	return virgl_submit_words(queue, words, dwords + 6);
+}
+
+static boolean_t
+virgl_alpha_setup(const struct virtio_gpu_queue *queue, uint32_t target, uint32_t texture)
+{
+	enum {
+		blend = 11, rasterizer, dsa, vs, fs, elements, view = VIRGL_CURSOR_VIEW, sampler, surface,
+		vertex_stage = 0, fragment_stage = 1,
+	};
+	const char vs_text[] =
+	    "VERT\n"
+	    "DCL SV[0], VERTEXID\n"
+	    "DCL OUT[0], POSITION\n"
+	    "DCL OUT[1], GENERIC[0]\n"
+	    "DCL TEMP[0]\n"
+	    "IMM[0] UINT32 {1, 0, 0, 0}\n"
+	    "IMM[1] FLT32 {0.5, -0.5, 0.0, 1.0}\n"
+	    "0: AND TEMP[0].x, SV[0].xxxx, IMM[0].xxxx\n"
+	    "1: USHR TEMP[0].y, SV[0].xxxx, IMM[0].xxxx\n"
+	    "2: U2F TEMP[0].xy, TEMP[0].xyxy\n"
+	    "3: ADD OUT[0].xy, TEMP[0].xyxy, -IMM[1].xxxx\n"
+	    "4: MOV OUT[0].zw, IMM[1].zzzw\n"
+	    "5: MAD OUT[1].xy, TEMP[0].xyxy, IMM[1].xyxy, IMM[1].zwzw\n"
+	    "6: MOV OUT[1].zw, IMM[1].zzzw\n"
+	    "7: END\n";
+	const char fs_text[] =
+	    "FRAG\n"
+	    "DCL IN[0], GENERIC[0], LINEAR\n"
+	    "DCL OUT[0], COLOR\n"
+	    "DCL SAMP[0]\n"
+	    "DCL SVIEW[0], 2D, FLOAT\n"
+	    "0: TEX OUT[0], IN[0], SAMP[0], 2D\n"
+	    "1: END\n";
+	_Static_assert((sizeof(vs_text) + 3) / 4 + 6 <= 120, "VirGL vertex shader command fits queue");
+	_Static_assert((sizeof(fs_text) + 3) / 4 + 6 <= 120, "VirGL fragment shader command fits queue");
+	/* RGB uses SRC_ALPHA / INV_SRC_ALPHA, alpha uses ONE / INV_SRC_ALPHA. */
+	const uint32_t blend_target = 1U | (3U << 4) | (0x13U << 9) |
+	    (1U << 17) | (0x13U << 22) | (VIRGL_BLIT_RGBA << 27);
+	/* These are IEEE 754 words. Kernel code does not perform floating-point arithmetic. */
+	const uint32_t one = 0x3f800000;
+	const uint32_t setup[] = {
+		VIRGL_CREATE(VIRGL_OBJECT_BLEND, 11), blend, 0, 0, blend_target, 0, 0, 0, 0, 0, 0, 0,
+		VIRGL_BIND(VIRGL_OBJECT_BLEND), blend,
+		VIRGL_CREATE(VIRGL_OBJECT_RASTERIZER, 9), rasterizer, (1U << 1) | (1U << 29), one, 0, 0, one, 0, 0, 0,
+		VIRGL_BIND(VIRGL_OBJECT_RASTERIZER), rasterizer,
+		VIRGL_CREATE(VIRGL_OBJECT_DSA, 5), dsa, 0, 0, 0, 0,
+		VIRGL_BIND(VIRGL_OBJECT_DSA), dsa,
+		VIRGL_CREATE(VIRGL_OBJECT_VERTEX_ELEMENTS, 1), elements,
+		VIRGL_BIND(VIRGL_OBJECT_VERTEX_ELEMENTS), elements,
+		VIRGL_CREATE(VIRGL_OBJECT_SURFACE, 5), surface, target, VIRGL_FORMAT_B8G8R8A8_UNORM, 0, 0,
+		VIRGL_CMD(VIRGL_CCMD_SET_FRAMEBUFFER, 0, 3), 1, 0, surface,
+		VIRGL_CREATE(VIRGL_OBJECT_SAMPLER_STATE, 9), sampler, 2U | (2U << 3) | (2U << 6) | (2U << 11), 0, 0, 0, 0, 0, 0, 0,
+		VIRGL_CREATE(VIRGL_OBJECT_SAMPLER_VIEW, 6), view, texture, VIRGL_FORMAT_B8G8R8A8_UNORM, 0, 0, (1U << 3) | (2U << 6) | (3U << 9),
+		VIRGL_CMD(VIRGL_CCMD_SET_SAMPLER_VIEWS, 0, 3), fragment_stage, 0, view,
+		VIRGL_CMD(VIRGL_CCMD_BIND_SAMPLER_STATES, 0, 3), fragment_stage, 0, sampler,
+	};
+	const uint32_t bind[] = {
+		VIRGL_CMD(VIRGL_CCMD_BIND_SHADER, 0, 2), vs, vertex_stage,
+		VIRGL_CMD(VIRGL_CCMD_BIND_SHADER, 0, 2), fs, fragment_stage,
+	};
+	return virgl_submit_words(queue, setup, sizeof(setup) / sizeof(*setup)) &&
+	       virgl_test_shader(queue, vs, vertex_stage, vs_text, sizeof(vs_text)) &&
+	       virgl_test_shader(queue, fs, fragment_stage, fs_text, sizeof(fs_text)) &&
+	       virgl_submit_words(queue, bind, sizeof(bind) / sizeof(*bind));
+}
+
+/* Viewport coordinates are small integers, so encode their exact IEEE 754 words. */
+static uint32_t
+virgl_float_word(int value)
+{
+	if (value == 0) {
+		return 0;
+	}
+	uint32_t magnitude = value < 0 ? (uint32_t)-value : (uint32_t)value;
+	unsigned exponent = 31U - __builtin_clz(magnitude);
+	return (value < 0 ? 1U << 31 : 0) | ((127 + exponent) << 23) |
+	       ((magnitude << (23 - exponent)) & 0x7fffff);
+}
+
+static boolean_t
+virgl_alpha_draw(const struct virtio_gpu_queue *queue, uint32_t view, int x, int y,
+    int width, int height, int target_height)
+{
+	const uint32_t half = 0x3f000000;
+	/* VirGL's OpenGL viewport uses a bottom-left origin, while SkyLight damage
+	 * and Y_0_TOP textures use top-left guest coordinates. The negative Y
+	 * scale reverses vertex interpolation to keep the sprite upright. */
+	const uint32_t draw[] = {
+		VIRGL_CMD(VIRGL_CCMD_SET_SAMPLER_VIEWS, 0, 3), 1 /* fragment */, 0, view,
+		VIRGL_CMD(VIRGL_CCMD_SET_VIEWPORT, 0, 7), 0, virgl_float_word(width), virgl_float_word(-height), half,
+		virgl_float_word(x + width / 2), virgl_float_word(target_height - y - height / 2), half,
+		VIRGL_CMD(VIRGL_CCMD_DRAW_VBO, 0, 12), 0, 4, 5 /* triangle strip */, 0, 1, 0, 0, 0, 0, 0, 3, 0,
+	};
+	return virgl_submit_words(queue, draw, sizeof(draw) / sizeof(*draw));
+}
+
+static boolean_t
+virgl_test_compare(const uint32_t *bottom, const uint32_t *top, const uint32_t *output, boolean_t blend)
+{
+	unsigned max_error = 0;
+	for (unsigned y = 0; y < VIRGL_TEST_EDGE; y++) {
+		for (unsigned x = 0; x < VIRGL_TEST_EDGE; x++) {
+			const unsigned start = VIRGL_TEST_OVERLAY_START, end = start + VIRGL_TEST_OVERLAY_SIZE;
+			unsigned i = y * VIRGL_TEST_EDGE + x;
+			uint32_t expected = bottom[i];
+			unsigned alpha = 255;
+			if (start <= x && x < end && start <= y && y < end) {
+				uint32_t source = top[(y - start) * VIRGL_TEST_EDGE + x - start];
+				if (blend) {
+					alpha = source >> 24;
+					expected = 0xff000000;
+					for (unsigned shift = 0; shift < 24; shift += 8) {
+						unsigned dst = (bottom[i] >> shift) & 255;
+						unsigned src = (source >> shift) & 255;
+						expected |= ((dst * (255 - alpha) + src * alpha + 127) / 255) << shift;
+					}
+				} else {
+					expected = source;
+				}
+			}
+			for (unsigned shift = 0; shift < 32; shift += 8) {
+				int delta = (int)((output[i] >> shift) & 255) - (int)((expected >> shift) & 255);
+				unsigned error = delta < 0 ? -delta : delta;
+				unsigned tolerance = blend && alpha != 0 && alpha != 255 && shift < 24 ? 1 : 0;
+				if (error > tolerance) {
+					kprintf("IOAccelerator: VirGL %s mismatch at (%u,%u): got %08x expected %08x\n",
+					    blend ? "alpha draw" : "BLIT", x, y, output[i], expected);
+					return FALSE;
+				}
+				if (error > max_error) {
+					max_error = error;
+				}
+			}
+		}
+	}
+	if (blend) {
+		kprintf("IOAccelerator: VirGL alpha draw matches %u CPU reference pixels (max channel error %u)\n",
+		    VIRGL_TEST_EDGE * VIRGL_TEST_EDGE, max_error);
+	} else {
+		kprintf("IOAccelerator: VirGL composite matches all %u CPU reference pixels\n",
+		    VIRGL_TEST_EDGE * VIRGL_TEST_EDGE);
+	}
+	return TRUE;
+}
+
+static boolean_t
+virgl_test_composite(const struct virtio_gpu_queue *queue, unsigned scanout, vm_offset_t pixels)
+{
+	uint32_t *bottom = (uint32_t *)pixels;
+	uint32_t *top = (uint32_t *)(pixels + PAGE_SIZE);
+	uint32_t *output = (uint32_t *)(pixels + 2 * PAGE_SIZE);
+	uint32_t *alpha_top = (uint32_t *)(pixels + 3 * PAGE_SIZE);
+	uint32_t *alpha_output = (uint32_t *)(pixels + 4 * PAGE_SIZE);
+	for (uint32_t y = 0; y < VIRGL_TEST_EDGE; y++) {
+		for (uint32_t x = 0; x < VIRGL_TEST_EDGE; x++) {
+			unsigned i = y * VIRGL_TEST_EDGE + x;
+			bottom[i] = 0xff000030 | (x * 7 << 16) | (y * 7 << 8);
+			top[i] = 0xff300000 | (y * 7 << 8) | x * 7;
+			output[i] = 0;
+			unsigned alpha = x < 5 ? 0 : (x < 11 ? 128 : 255);
+			alpha_top[i] = (top[i] & 0x00ffffff) | (alpha << 24);
+			alpha_output[i] = 0;
+		}
+	}
+	struct virtio_gpu_ctx_create context = {
+		.header = { .type = VIRTIO_GPU_CMD_CTX_CREATE, .ctx_id = VIRGL_TEST_CTX },
+		.name_length = 8, .name = "SkyLight",
+	};
+	if (!virtio_gpu_request(queue, &context, sizeof(context), VIRTIO_GPU_RESP_OK_NODATA, sizeof(context.header)) ||
+	    !virgl_test_resource(queue, VIRGL_TEST_BOTTOM, pixels) ||
+	    !virgl_test_resource(queue, VIRGL_TEST_TOP, pixels + PAGE_SIZE) ||
+	    !virgl_test_resource(queue, VIRGL_TEST_OUTPUT, pixels + 2 * PAGE_SIZE) ||
+	    !virgl_test_transfer(queue, VIRGL_TEST_BOTTOM, VIRTIO_GPU_CMD_TRANSFER_TO_HOST_3D) ||
+	    !virgl_test_transfer(queue, VIRGL_TEST_TOP, VIRTIO_GPU_CMD_TRANSFER_TO_HOST_3D)) {
+		return FALSE;
 	}
 
-	ps2_packet_idx = 0;
-	kprintf("IOAccelerator [INPUT]: PS/2 Keyboard and Mouse hardware drivers enabled!\n");
+	/* Copy the first texture, then place an opaque rectangle from the second over it. */
+	const uint32_t overlay_start = VIRGL_TEST_OVERLAY_START, overlay_size = VIRGL_TEST_OVERLAY_SIZE;
+	struct virtio_gpu_submit_blits submit = {
+		.header = { .type = VIRTIO_GPU_CMD_SUBMIT_3D, .ctx_id = VIRGL_TEST_CTX },
+		.size = sizeof(submit.blits),
+		.blits = {
+			{
+				.command = VIRGL_CCMD_BLIT | (VIRGL_BLIT_WORDS << 16), .flags = VIRGL_BLIT_RGBA | VIRGL_BLIT_LINEAR,
+				.dst = { VIRGL_TEST_OUTPUT, 0, VIRGL_FORMAT_B8G8R8A8_UNORM,
+					{ 0, 0, 0, VIRGL_TEST_EDGE, VIRGL_TEST_EDGE, 1 } },
+				.src = { VIRGL_TEST_BOTTOM, 0, VIRGL_FORMAT_B8G8R8A8_UNORM,
+					{ 0, 0, 0, VIRGL_TEST_EDGE, VIRGL_TEST_EDGE, 1 } },
+			}, {
+				.command = VIRGL_CCMD_BLIT | (VIRGL_BLIT_WORDS << 16), .flags = VIRGL_BLIT_RGBA | VIRGL_BLIT_LINEAR,
+				.dst = { VIRGL_TEST_OUTPUT, 0, VIRGL_FORMAT_B8G8R8A8_UNORM,
+					{ overlay_start, overlay_start, 0, overlay_size, overlay_size, 1 } },
+				.src = { VIRGL_TEST_TOP, 0, VIRGL_FORMAT_B8G8R8A8_UNORM,
+					{ 0, 0, 0, overlay_size, overlay_size, 1 } },
+			},
+		},
+	};
+	if (!virtio_gpu_request(queue, &submit, sizeof(submit), VIRTIO_GPU_RESP_OK_NODATA, sizeof(submit.header)) ||
+	    !virgl_test_transfer(queue, VIRGL_TEST_OUTPUT, VIRTIO_GPU_CMD_TRANSFER_FROM_HOST_3D) ||
+	    !virgl_test_compare(bottom, top, output, FALSE)) {
+		return FALSE;
+	}
+
+	/* Use a separate target and a striped overlay for the source-over test. */
+	submit.blits[0].dst.resource = VIRGL_TEST_ALPHA_OUTPUT;
+	submit.size = sizeof(submit.blits[0]);
+	uint32_t submit_size = sizeof(submit) - sizeof(submit.blits[1]);
+	if (!virgl_test_resource(queue, VIRGL_TEST_ALPHA_TOP, (vm_offset_t)alpha_top) ||
+	    !virgl_test_resource(queue, VIRGL_TEST_ALPHA_OUTPUT, (vm_offset_t)alpha_output) ||
+	    !virgl_test_transfer(queue, VIRGL_TEST_ALPHA_TOP, VIRTIO_GPU_CMD_TRANSFER_TO_HOST_3D) ||
+	    !virtio_gpu_request(queue, &submit, submit_size, VIRTIO_GPU_RESP_OK_NODATA, sizeof(submit.header)) ||
+	    !virgl_alpha_setup(queue, VIRGL_TEST_ALPHA_OUTPUT, VIRGL_TEST_ALPHA_TOP) ||
+	    !virgl_alpha_draw(queue, VIRGL_CURSOR_VIEW, VIRGL_TEST_OVERLAY_START, VIRGL_TEST_OVERLAY_START,
+	    VIRGL_TEST_OVERLAY_SIZE, VIRGL_TEST_OVERLAY_SIZE, VIRGL_TEST_EDGE) ||
+	    !virgl_test_transfer(queue, VIRGL_TEST_ALPHA_OUTPUT, VIRTIO_GPU_CMD_TRANSFER_FROM_HOST_3D) ||
+	    !virgl_test_compare(bottom, alpha_top, alpha_output, TRUE)) {
+		return FALSE;
+	}
+	kprintf("IOAccelerator: VirGL readback GPA=0x%llx bytes=%zu\n", kvtophys((vm_offset_t)alpha_output), VIRGL_TEST_BYTES);
+
+	struct virtio_gpu_rect rect = { .width = VIRGL_TEST_EDGE, .height = VIRGL_TEST_EDGE };
+	struct virtio_gpu_set_scanout set = {
+		.header.type = VIRTIO_GPU_CMD_SET_SCANOUT,
+		.rect = rect, .scanout = scanout, .resource = VIRGL_TEST_ALPHA_OUTPUT,
+	};
+	struct virtio_gpu_flush flush = {
+		.header.type = VIRTIO_GPU_CMD_RESOURCE_FLUSH,
+		.rect = rect, .resource = VIRGL_TEST_ALPHA_OUTPUT,
+	};
+	return virtio_gpu_request(queue, &set, sizeof(set), VIRTIO_GPU_RESP_OK_NODATA, sizeof(set.header)) &&
+	       virtio_gpu_request(queue, &flush, sizeof(flush), VIRTIO_GPU_RESP_OK_NODATA, sizeof(flush.header));
+}
+
+static boolean_t
+virgl_live_init(const struct virtio_gpu_queue *queue, unsigned scanout,
+    volatile struct virtio_pci_common_cfg *common)
+{
+	struct vc_fb_geometry fb;
+	if (vc_fb_geometry(&fb) != 0 || !fb.width || !fb.height ||
+	    fb.width > 4096 || fb.height > 2160 || fb.depth != 32) {
+		return FALSE;
+	}
+	g_virgl_fb.width = fb.width;
+	g_virgl_fb.height = fb.height;
+	int readback = 0;
+	PE_parse_boot_argn("virgl_readback", &readback, sizeof(readback));
+	g_virgl_fb.readback = readback != 0;
+	vm_size_t surface_bytes = round_page((vm_size_t)fb.width * fb.height * sizeof(uint32_t));
+	vm_size_t cursor_bytes = round_page(VIRGL_CURSOR_TEXTURE_EDGE * VIRGL_CURSOR_TEXTURE_EDGE * sizeof(uint32_t));
+	if (kmem_alloc_contig(kernel_map, &g_virgl_fb.base, surface_bytes, 0, 0, 0, 0,
+	    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS ||
+	    kmem_alloc_contig(kernel_map, &g_virgl_fb.cursor, cursor_bytes, 0, 0, 0, 0,
+	    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS ||
+	    (readback && kmem_alloc_contig(kernel_map, &g_virgl_fb.output, surface_bytes, 0, 0, 0, 0,
+	    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS)) {
+		return FALSE;
+	}
+
+	struct virtio_gpu_ctx_create context = {
+		.header = { .type = VIRTIO_GPU_CMD_CTX_CREATE, .ctx_id = VIRGL_TEST_CTX },
+		.name_length = 8, .name = "SkyLight",
+	};
+	struct virtio_gpu_set_scanout set = {
+		.header.type = VIRTIO_GPU_CMD_SET_SCANOUT,
+		.rect = { .width = fb.width, .height = fb.height }, .scanout = scanout,
+		.resource = VIRGL_LIVE_OUTPUT,
+	};
+	if (!virtio_gpu_request(queue, &context, sizeof(context), VIRTIO_GPU_RESP_OK_NODATA, sizeof(context.header)) ||
+	    !virgl_create_resource(queue, VIRGL_LIVE_BASE, g_virgl_fb.base, fb.width, fb.height) ||
+	    !virgl_create_resource(queue, VIRGL_LIVE_CURSOR, g_virgl_fb.cursor,
+	    VIRGL_CURSOR_TEXTURE_EDGE, VIRGL_CURSOR_TEXTURE_EDGE) ||
+	    !virgl_create_resource(queue, VIRGL_LIVE_OUTPUT, g_virgl_fb.output, fb.width, fb.height) ||
+	    !virgl_alpha_setup(queue, VIRGL_LIVE_OUTPUT, VIRGL_LIVE_CURSOR) ||
+	    !virtio_gpu_request(queue, &set, sizeof(set), VIRTIO_GPU_RESP_OK_NODATA, sizeof(set.header))) {
+		return FALSE;
+	}
+	g_virgl_fb.queue = *queue;
+	g_virgl_fb.common = common;
+	kprintf("IOAccelerator: SkyLight VirGL cursor scanout %u ready (%ux%u)\n", scanout, fb.width, fb.height);
+	return TRUE;
 }
 
 void
 io_accelerator_init(void)
 {
-	uint8_t bus, slot;
+	uint8_t bus = 0, slot = 0;
 	boolean_t found = FALSE;
 
-	kprintf("IOAccelerator: probing PCI bus for VirtIO-GPU (0x1AF4:0x1050)...\n");
-
-	for (bus = 0; bus < 4 && !found; bus++) {
-		for (slot = 0; slot < 32 && !found; slot++) {
-			uint32_t id = pci_read32(bus, slot, 0, 0);
-			uint16_t vendor = id & 0xffff;
-			uint16_t device = (id >> 16) & 0xffff;
-
-			if (vendor == VIRTIO_PCI_VENDOR && device == VIRTIO_PCI_DEVICE_GPU) {
-				g_ioaccel.pci_bus = bus;
-				g_ioaccel.pci_slot = slot;
-				g_ioaccel.pci_func = 0;
+	kprintf("IOAccelerator: probing PCI for VirtIO-GPU\n");
+	for (uint8_t b = 0; b < 4 && !found; b++) {
+		for (uint8_t s = 0; s < 32; s++) {
+			uint32_t id = pci_read32(b, s, 0, 0);
+			if (id == ((uint32_t)VIRTIO_PCI_DEVICE_GPU << 16 | VIRTIO_PCI_VENDOR)) {
+				bus = b;
+				slot = s;
 				found = TRUE;
-				kprintf("IOAccelerator: found VirtIO-GPU at PCI [%02x:%02x.0]\n", bus, slot);
+				break;
 			}
 		}
 	}
-
 	if (!found) {
 		kprintf("IOAccelerator: VirtIO-GPU device not found on PCI bus\n");
 		return;
 	}
 
-	/* 1. Enable Bus Master, Memory Space, and I/O Space */
-	uint32_t cmd = pci_read32(g_ioaccel.pci_bus, g_ioaccel.pci_slot, 0, 0x04);
-	pci_write32(g_ioaccel.pci_bus, g_ioaccel.pci_slot, 0, 0x04, cmd | 0x07);
+	g_ioaccel.pci_vendor = VIRTIO_PCI_VENDOR;
+	g_ioaccel.pci_device = VIRTIO_PCI_DEVICE_GPU;
+	kprintf("IOAccelerator: found VirtIO-GPU at PCI [%02x:%02x.0]\n", bus, slot);
+	uint32_t command = pci_read32(bus, slot, 0, 0x04) & 0xffff;
+	pci_write32(bus, slot, 0, 0x04, command | 0x06); /* Memory space and bus master. */
 
-	/* 2. Read 64-bit Base Address Registers */
-	uint64_t bar0_l = pci_read32(g_ioaccel.pci_bus, g_ioaccel.pci_slot, 0, 0x10) & ~0x0f;
-	uint64_t bar2_l = pci_read32(g_ioaccel.pci_bus, g_ioaccel.pci_slot, 0, 0x18) & ~0x0f;
-	uint64_t bar2_h = pci_read32(g_ioaccel.pci_bus, g_ioaccel.pci_slot, 0, 0x1c);
-	uint64_t bar4_l = pci_read32(g_ioaccel.pci_bus, g_ioaccel.pci_slot, 0, 0x20) & ~0x0f;
-	uint64_t bar4_h = pci_read32(g_ioaccel.pci_bus, g_ioaccel.pci_slot, 0, 0x24);
-
-	g_ioaccel.bar0_phys = (uint32_t)bar0_l;
-	uint64_t bar2_phys64 = (bar2_h << 32) | bar2_l;
-	uint64_t bar4_phys64 = (bar4_h << 32) | bar4_l;
-
-	g_ioaccel.bar2_phys = (uint32_t)bar2_phys64;
-	g_ioaccel.bar4_phys = (uint32_t)bar4_phys64;
-
-	kprintf("IOAccelerator: BAR0=0x%llx, BAR2=0x%llx (MMIO), BAR4=0x%llx (Hostmem 256MB)\n",
-	    (unsigned long long)bar0_l, (unsigned long long)bar2_phys64, (unsigned long long)bar4_phys64);
-
-	/* 3. Map BAR2 (Modern MMIO Capabilities: common_cfg, notify_cfg, isr, device_cfg) */
-	vm_offset_t bar2_virt = io_map_spec((vm_map_offset_t)bar2_phys64, 16384, 0x7 /* VM_WIMG_IO */);
-	if (!bar2_virt) {
-		kprintf("IOAccelerator: failed to map BAR2 MMIO\n");
+	uint64_t common_phys = 0, notify_phys = 0;
+	uint32_t notify_length = 0, notify_multiplier = 0;
+	uint8_t cap = pci_read32(bus, slot, 0, 0x34) & 0xff;
+	for (unsigned remaining = 48; cap >= 0x40 && !(cap & 3) && remaining; remaining--) {
+		uint32_t header = pci_read32(bus, slot, 0, cap);
+		uint8_t next = (header >> 8) & 0xff;
+		unsigned size = (header >> 16) & 0xff;
+		unsigned kind = header >> 24;
+		if ((header & 0xff) == 0x09 && size >= 16 && cap + size <= 256 &&
+		    (kind == VIRTIO_PCI_CAP_COMMON_CFG || kind == VIRTIO_PCI_CAP_NOTIFY_CFG)) {
+			unsigned bar = pci_read32(bus, slot, 0, cap + 4) & 0xff;
+			uint32_t offset = pci_read32(bus, slot, 0, cap + 8);
+			uint32_t length = pci_read32(bus, slot, 0, cap + 12);
+			uint64_t base = virtio_gpu_read_bar(bus, slot, bar);
+			if (base && base <= UINT64_MAX - offset - length) {
+				if (kind == VIRTIO_PCI_CAP_COMMON_CFG && !common_phys &&
+				    length >= sizeof(struct virtio_pci_common_cfg) && !(offset & 3)) {
+					common_phys = base + offset;
+					kprintf("IOAccelerator: common config at BAR%u+0x%x\n", bar, offset);
+				} else if (kind == VIRTIO_PCI_CAP_NOTIFY_CFG && !notify_phys &&
+				    size >= 20 && length >= sizeof(uint16_t) && !(offset & 1)) {
+					notify_phys = base + offset;
+					notify_length = length;
+					notify_multiplier = pci_read32(bus, slot, 0, cap + 16);
+					kprintf("IOAccelerator: notifications at BAR%u+0x%x\n", bar, offset);
+				}
+			}
+		}
+		cap = next;
+	}
+	if (!common_phys || !notify_phys) {
+		kprintf("IOAccelerator: required PCI capabilities missing\n");
 		return;
 	}
-	g_ioaccel.bar4_virt = bar2_virt;
 
-	/* 4. Parse VirtIO PCI Capabilities */
-	uint8_t cap_ptr = (uint8_t)(pci_read32(g_ioaccel.pci_bus, g_ioaccel.pci_slot, 0, 0x34) & 0xff);
-	uint32_t common_off = 0x1000, notify_off = 0x3000;
-
-	int cap_limit = 32;
-	while (cap_ptr != 0 && --cap_limit > 0) {
-		uint32_t cap_hdr0 = pci_read32(g_ioaccel.pci_bus, g_ioaccel.pci_slot, 0, cap_ptr);
-		uint8_t cap_vndr = cap_hdr0 & 0xff;
-		uint8_t cap_next = (cap_hdr0 >> 8) & 0xff;
-		uint8_t cfg_type = (cap_hdr0 >> 24) & 0xff;
-
-		if (cap_vndr == 0x09) { /* PCI_CAP_ID_VNDR */
-			uint32_t cap_hdr1 = pci_read32(g_ioaccel.pci_bus, g_ioaccel.pci_slot, 0, cap_ptr + 4);
-			uint8_t bar = cap_hdr1 & 0xff;
-			uint32_t offset = pci_read32(g_ioaccel.pci_bus, g_ioaccel.pci_slot, 0, cap_ptr + 8);
-			uint32_t length = pci_read32(g_ioaccel.pci_bus, g_ioaccel.pci_slot, 0, cap_ptr + 12);
-
-			kprintf("IOAccelerator: VirtIO Cap type=%u at BAR%u+0x%x (len=%u)\n",
-			    cfg_type, bar, offset, length);
-
-			if (cfg_type == VIRTIO_PCI_CAP_COMMON_CFG && bar == 2) {
-				common_off = offset;
-			} else if (cfg_type == VIRTIO_PCI_CAP_NOTIFY_CFG && bar == 2) {
-				notify_off = offset;
-				g_ioaccel.notify_multiplier = pci_read32(g_ioaccel.pci_bus, g_ioaccel.pci_slot, 0, cap_ptr + 16);
-			}
-		}
-		cap_ptr = cap_next;
+	vm_offset_t common_map = io_map_spec(trunc_page(common_phys),
+	    round_page((common_phys & PAGE_MASK) + sizeof(struct virtio_pci_common_cfg)), VM_WIMG_IO);
+	if (!common_map) {
+		kprintf("IOAccelerator: cannot map common config\n");
+		return;
+	}
+	volatile struct virtio_pci_common_cfg *common =
+	    (volatile struct virtio_pci_common_cfg *)(common_map + (common_phys & PAGE_MASK));
+	if (!virtio_gpu_reset(common)) {
+		kprintf("IOAccelerator: device reset timed out\n");
+		return;
 	}
 
-	g_ioaccel.common_cfg = (volatile struct virtio_pci_common_cfg *)(bar2_virt + common_off);
-	g_ioaccel.notify_addr = (volatile uint16_t *)(bar2_virt + notify_off);
+	vm_offset_t page = 0, pixels = 0;
+	vm_size_t pixel_bytes = 0;
+	int virgl_test = 0, virgl_skylight = 0;
+	PE_parse_boot_argn("virgl_test", &virgl_test, sizeof(virgl_test));
+	PE_parse_boot_argn("virgl_skylight", &virgl_skylight, sizeof(virgl_skylight));
+	boolean_t virgl = virgl_test || virgl_skylight;
+	const char *error = "device does not offer Virtio 1.0";
+	common->device_status = VIRTIO_STATUS_ACKNOWLEDGE;
+	common->device_status |= VIRTIO_STATUS_DRIVER;
+	common->device_feature_select = 1;
+	uint32_t features_hi = common->device_feature;
+	if (!(features_hi & VIRTIO_F_VERSION_1_HI)) {
+		goto fail;
+	}
+	common->device_feature_select = 0;
+	if (virgl && !(common->device_feature & VIRTIO_GPU_F_VIRGL)) {
+		error = "device does not offer VirGL";
+		goto fail;
+	}
+	/* Keep features limited to the transport and the optional VirGL test. */
+	common->driver_feature_select = 0;
+	common->driver_feature = virgl ? VIRTIO_GPU_F_VIRGL : 0;
+	common->driver_feature_select = 1;
+	common->driver_feature = VIRTIO_F_VERSION_1_HI;
+	common->device_status |= VIRTIO_STATUS_FEATURES_OK;
+	if (!(common->device_status & VIRTIO_STATUS_FEATURES_OK)) {
+		error = "device rejected features";
+		goto fail;
+	}
 
-	/* 5. Device Reset & Status handshake */
-	g_ioaccel.common_cfg->device_status = 0; /* Reset */
-	g_ioaccel.common_cfg->device_status = VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER;
+	common->queue_select = 0;
+	uint16_t size = common->queue_size;
+	if (common->num_queues == 0 || size < 2 || (size & (size - 1)) || common->queue_enable) {
+		error = "invalid control queue";
+		goto fail;
+	}
+	if (size > 64) {
+		size = 64;
+	}
+	uint64_t notify_offset = (uint64_t)common->queue_notify_off * notify_multiplier;
+	if ((notify_offset & 1) || notify_offset > notify_length - sizeof(uint16_t)) {
+		error = "queue notification outside its capability";
+		goto fail;
+	}
+	uint64_t doorbell = notify_phys + notify_offset;
+	vm_offset_t notify_map = io_map_spec(trunc_page(doorbell), PAGE_SIZE, VM_WIMG_IO);
+	if (!notify_map) {
+		error = "cannot map queue notification";
+		goto fail;
+	}
+	volatile uint16_t *notify = (volatile uint16_t *)(notify_map + (doorbell & PAGE_MASK));
 
-	/* 6. Read Features */
-	g_ioaccel.common_cfg->device_feature_select = 0;
-	uint32_t f0 = g_ioaccel.common_cfg->device_feature;
-	g_ioaccel.common_cfg->device_feature_select = 1;
-	uint32_t f1 = g_ioaccel.common_cfg->device_feature;
+	if (kmem_alloc_contig(kernel_map, &page, PAGE_SIZE, 0, 0, 0, 0,
+	    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+		error = "cannot allocate control queue";
+		goto fail;
+	}
+	bzero((void *)page, PAGE_SIZE);
+	struct virtio_gpu_queue queue = { .page = page, .phys = kvtophys(page), .size = size, .notify = notify };
+	struct vring_avail *avail = (struct vring_avail *)(page + VIRTIO_GPU_AVAIL_OFFSET);
+	avail->flags = VRING_AVAIL_F_NO_INTERRUPT;
+	uint64_t desc_phys = queue.phys + VIRTIO_GPU_DESC_OFFSET;
+	uint64_t avail_phys = queue.phys + VIRTIO_GPU_AVAIL_OFFSET;
+	uint64_t used_phys = queue.phys + VIRTIO_GPU_USED_OFFSET;
+	common->queue_size = size;
+	common->queue_desc_lo = (uint32_t)desc_phys;
+	common->queue_desc_hi = (uint32_t)(desc_phys >> 32);
+	common->queue_avail_lo = (uint32_t)avail_phys;
+	common->queue_avail_hi = (uint32_t)(avail_phys >> 32);
+	common->queue_used_lo = (uint32_t)used_phys;
+	common->queue_used_hi = (uint32_t)(used_phys >> 32);
+	__sync_synchronize();
+	common->queue_enable = 1;
+	common->device_status |= VIRTIO_STATUS_DRIVER_OK;
 
-	kprintf("IOAccelerator: GPU features [0..31]=0x%08x, [32..63]=0x%08x\n", f0, f1);
+	struct virtio_gpu_ctrl_hdr display_request = { .type = VIRTIO_GPU_CMD_GET_DISPLAY_INFO };
+	struct virtio_gpu_display_info *reply = (struct virtio_gpu_display_info *)(page + VIRTIO_GPU_REPLY_OFFSET);
+	if (!virtio_gpu_request(&queue, &display_request, sizeof(display_request),
+	    VIRTIO_GPU_RESP_OK_DISPLAY_INFO, sizeof(*reply))) {
+		error = "GET_DISPLAY_INFO did not complete successfully";
+		goto fail;
+	}
 
-	/* Accept features and signal FEATURES_OK */
-	g_ioaccel.common_cfg->driver_feature_select = 0;
-	g_ioaccel.common_cfg->driver_feature = f0;
-	g_ioaccel.common_cfg->driver_feature_select = 1;
-	g_ioaccel.common_cfg->driver_feature = f1;
-	g_ioaccel.common_cfg->device_status |= VIRTIO_STATUS_FEATURES_OK;
-
-	/* 7. Setup Control Queue 0 */
-	g_ioaccel.common_cfg->queue_select = 0;
-	g_ioaccel.q_size = g_ioaccel.common_cfg->queue_size;
-	if (g_ioaccel.q_size > 64) g_ioaccel.q_size = 64;
-
-	uint16_t q_notif_off = g_ioaccel.common_cfg->queue_notify_off;
-	kprintf("IOAccelerator: Queue 0 size=%u, num_queues=%u, q_notif_off=%u, multiplier=%u\n",
-	    g_ioaccel.q_size, g_ioaccel.common_cfg->num_queues, q_notif_off, g_ioaccel.notify_multiplier);
-
-	g_ioaccel.notify_addr = (volatile uint16_t *)(bar2_virt + notify_off + q_notif_off * g_ioaccel.notify_multiplier);
-
-	/* Allocate physically contiguous page for descriptor rings */
-	vm_offset_t vq_page = 0;
-	kern_return_t kr = kmem_alloc_contig(kernel_map, &vq_page, PAGE_SIZE, 0, 0, 0, 0, VM_KERN_MEMORY_IOKIT);
-	if (kr == KERN_SUCCESS && vq_page != 0) {
-		bzero((void *)vq_page, PAGE_SIZE);
-		g_ioaccel.vq_mem_virt = vq_page;
-		g_ioaccel.vq_mem_phys = (uint64_t)kvtophys(vq_page);
-
-		/* Layout: desc (64 * 16 = 1024), avail (4 + 64*2 = 132), used (4 + 64*8 = 516) */
-		g_ioaccel.desc = (struct vring_desc *)vq_page;
-		g_ioaccel.avail = (struct vring_avail *)(vq_page + 1024);
-		g_ioaccel.used = (struct vring_used *)(vq_page + 2048);
-
-		g_ioaccel.common_cfg->queue_select = 0;
-		g_ioaccel.common_cfg->queue_size = g_ioaccel.q_size;
-		g_ioaccel.common_cfg->queue_desc_lo = (uint32_t)(g_ioaccel.vq_mem_phys & 0xFFFFFFFF);
-		g_ioaccel.common_cfg->queue_desc_hi = (uint32_t)(g_ioaccel.vq_mem_phys >> 32);
-		g_ioaccel.common_cfg->queue_avail_lo = (uint32_t)((g_ioaccel.vq_mem_phys + 1024) & 0xFFFFFFFF);
-		g_ioaccel.common_cfg->queue_avail_hi = (uint32_t)((g_ioaccel.vq_mem_phys + 1024) >> 32);
-		g_ioaccel.common_cfg->queue_used_lo = (uint32_t)((g_ioaccel.vq_mem_phys + 2048) & 0xFFFFFFFF);
-		g_ioaccel.common_cfg->queue_used_hi = (uint32_t)((g_ioaccel.vq_mem_phys + 2048) >> 32);
-		__sync_synchronize();
-		g_ioaccel.common_cfg->queue_enable = 1;
-		__sync_synchronize();
-
-		/* Set DRIVER_OK */
-		g_ioaccel.common_cfg->device_status |= VIRTIO_STATUS_DRIVER_OK;
-		g_ioaccel.initialized = TRUE;
-		g_ioaccel.venus_supported = (f0 & (1 << 4)) ? 1 : 0; /* CONTEXT_INIT */
-
-		kprintf("IOAccelerator: Virtqueue 0 initialized (phys=0x%llx), DRIVER_OK, Venus=%u\n",
-		    g_ioaccel.vq_mem_phys, g_ioaccel.venus_supported);
-
-		/* 8. Allocate Contiguous DMA Buffer for 3D Command Submission */
-		vm_offset_t dma_page = 0;
-		kr = kmem_alloc_contig(kernel_map, &dma_page, 65536, 0, 0, 0, 0, VM_KERN_MEMORY_IOKIT);
-		if (kr == KERN_SUCCESS && dma_page != 0) {
-			bzero((void *)dma_page, 65536);
-			g_ioaccel.dma_virt = dma_page;
-			g_ioaccel.dma_phys = (uint64_t)kvtophys(dma_page);
-			kprintf("IOAccelerator: 64KB DMA Buffer allocated (phys=0x%llx)\n", g_ioaccel.dma_phys);
-
-			/* 9. Test Hardware End-to-End: Create Venus 3D Context (Capset 4) */
-			struct {
-				uint32_t type;
-				uint32_t flags;
-				uint64_t fence_id;
-				uint32_t ctx_id;
-				uint32_t padding;
-				uint32_t nlen;
-				uint32_t context_init;
-				char debug_name[64];
-			} __attribute__((packed)) ctx_cmd;
-
-			bzero(&ctx_cmd, sizeof(ctx_cmd));
-			ctx_cmd.type = 0x0200; /* VIRTIO_GPU_CMD_CTX_CREATE */
-			ctx_cmd.ctx_id = 1;
-			ctx_cmd.nlen = 5;
-			ctx_cmd.context_init = 0; /* Standard Virgl 3D context */
-			ctx_cmd.debug_name[0] = 'M'; ctx_cmd.debug_name[1] = 'e';
-			ctx_cmd.debug_name[2] = 't'; ctx_cmd.debug_name[3] = 'a'; ctx_cmd.debug_name[4] = 'l';
-
-			/* Setup Descriptors */
-			bcopy(&ctx_cmd, (void *)g_ioaccel.dma_virt, sizeof(ctx_cmd));
-
-			g_ioaccel.desc[0].addr = g_ioaccel.dma_phys;
-			g_ioaccel.desc[0].len = sizeof(ctx_cmd);
-			g_ioaccel.desc[0].flags = 1; /* VRING_DESC_F_NEXT */
-			g_ioaccel.desc[0].next = 1;
-
-			g_ioaccel.desc[1].addr = g_ioaccel.dma_phys + 32768;
-			g_ioaccel.desc[1].len = 24; /* sizeof(struct virtio_gpu_ctrl_hdr) */
-			g_ioaccel.desc[1].flags = 2; /* VRING_DESC_F_WRITE */
-			g_ioaccel.desc[1].next = 0;
-
-			/* Post to available ring */
-			g_ioaccel.avail->ring[0] = 0;
-			__sync_synchronize();
-			g_ioaccel.avail->idx = 1;
-			__sync_synchronize();
-
-			/* Flush CPU caches to physical RAM for DMA */
-			__asm__ volatile("clflush (%0)" : : "r"(&g_ioaccel.desc[0]) : "memory");
-			__asm__ volatile("clflush (%0)" : : "r"(&g_ioaccel.desc[1]) : "memory");
-			__asm__ volatile("clflush (%0)" : : "r"(g_ioaccel.avail) : "memory");
-			__asm__ volatile("clflush (%0)" : : "r"(g_ioaccel.used) : "memory");
-			__asm__ volatile("clflush (%0)" : : "r"((void *)g_ioaccel.dma_virt) : "memory");
-			__asm__ volatile("clflush (%0)" : : "r"((void *)(g_ioaccel.dma_virt + 32768)) : "memory");
-			__sync_synchronize();
-
-			/* Ring doorbell (kick queue 0) */
-			*g_ioaccel.notify_addr = 0;
-			__sync_synchronize();
-			(void)g_ioaccel.common_cfg->device_status;
-
-			/* Wait for response from Host GPU */
-			int timeout = 1000;
-			while (g_ioaccel.used->idx == 0 && --timeout > 0) {
-				delay(50);
-				(void)g_ioaccel.common_cfg->device_status;
+	unsigned scanout = VIRTIO_GPU_MAX_SCANOUTS;
+	for (unsigned i = 0; i < VIRTIO_GPU_MAX_SCANOUTS; i++) {
+		if (reply->scanout[i].enabled) {
+			kprintf("IOAccelerator: scanout %u %ux%u\n", i,
+			    reply->scanout[i].rect.width, reply->scanout[i].rect.height);
+			if (scanout == VIRTIO_GPU_MAX_SCANOUTS) {
+				scanout = i;
 			}
-			g_ioaccel.last_used_idx = g_ioaccel.used->idx;
-
-			uint32_t *resp_hdr = (uint32_t *)(g_ioaccel.dma_virt + 32768);
-			kprintf("IOAccelerator: CTX_CREATE (Venus Context 1) -> Host Response: 0x%04x (used_idx=%u)\n",
-			    resp_hdr[0], g_ioaccel.used->idx);
 		}
-			ps2_mouse_init();
+	}
+	g_ioaccel.num_queues = common->num_queues;
+	g_ioaccel.queue_size = size;
+	if (virgl_test) {
+		if (scanout == VIRTIO_GPU_MAX_SCANOUTS) {
+			error = "no enabled scanout for VirGL test";
+			goto fail;
+		}
+		pixel_bytes = VIRGL_TEST_PAGES * PAGE_SIZE;
+		if (kmem_alloc_contig(kernel_map, &pixels, pixel_bytes, 0, 0, 0, 0,
+		    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+			error = "cannot allocate VirGL test textures";
+			goto fail;
+		}
+		if (!virgl_test_composite(&queue, scanout, pixels)) {
+			error = "VirGL composite test did not complete successfully";
+			goto fail;
+		}
+		kprintf("IOAccelerator: VirGL composite on scanout %u (%ux%u)\n",
+		    scanout, VIRGL_TEST_EDGE, VIRGL_TEST_EDGE);
+		return;
+	}
+	if (virgl_skylight) {
+		if (scanout == VIRTIO_GPU_MAX_SCANOUTS || !virgl_live_init(&queue, scanout, common)) {
+			error = "cannot initialize SkyLight VirGL scanout";
+			goto fail;
+		}
+		return;
+	}
+	int show_pattern = 0, mirror_skylight = 0;
+	PE_parse_boot_argn("virtio_scanout", &show_pattern, sizeof(show_pattern));
+	PE_parse_boot_argn("virtio_skylight", &mirror_skylight, sizeof(mirror_skylight));
+	if (show_pattern || mirror_skylight) {
+		if (scanout == VIRTIO_GPU_MAX_SCANOUTS) {
+			error = "no enabled VirtIO scanout";
+			goto fail;
+		}
+		struct virtio_gpu_rect rect = { .width = VIRTIO_GPU_TEST_WIDTH, .height = VIRTIO_GPU_TEST_HEIGHT };
+		if (mirror_skylight) {
+			struct vc_fb_geometry fb;
+			if (vc_fb_geometry(&fb) != 0 || !fb.width || !fb.height ||
+			    fb.width > 4096 || fb.height > 2160 || fb.depth != 32) {
+				error = "unsupported GOP geometry for SkyLight scanout";
+				goto fail;
+			}
+			rect.width = fb.width;
+			rect.height = fb.height;
+		}
+		uint32_t pitch = rect.width * sizeof(uint32_t);
+		pixel_bytes = round_page((vm_size_t)pitch * rect.height);
+		if (kmem_alloc_contig(kernel_map, &pixels, pixel_bytes, 0, 0, 0, 0,
+		    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+			error = "cannot allocate scanout backing";
+			goto fail;
+		}
+		if (mirror_skylight) {
+			bzero((void *)pixels, pixel_bytes);
+		} else {
+			virtio_gpu_fill_test_pattern(pixels);
+		}
+		if (!virtio_gpu_create_scanout(&queue, scanout, pixels, rect.width, rect.height)) {
+			error = "cannot configure scanout resource";
+			goto fail;
+		}
+		/* The scanout and its DMA storage are owned by this device until reboot. */
+		if (mirror_skylight) {
+			g_virtio_fb.queue = queue;
+			g_virtio_fb.common = common;
+			g_virtio_fb.pixels = pixels;
+			g_virtio_fb.width = rect.width;
+			g_virtio_fb.height = rect.height;
+			kprintf("IOAccelerator: SkyLight VirtIO scanout %u ready (%ux%u)\n", scanout, rect.width, rect.height);
+		} else {
+			if (!virtio_gpu_update(&queue, rect, pitch)) {
+				error = "test scanout did not complete successfully";
+				goto fail;
+			}
+			kprintf("IOAccelerator: VirtIO test pattern on scanout %u (%ux%u)\n", scanout, rect.width, rect.height);
+		}
+		return;
+	}
+
+	if (virtio_gpu_reset(common)) {
+		kmem_free(kernel_map, page, PAGE_SIZE);
 	} else {
-		kprintf("IOAccelerator: kmem_alloc_contig failed for virtqueue: %d\n", kr);
+		kprintf("IOAccelerator: device reset after GET_DISPLAY_INFO timed out\n");
 	}
+	return;
+
+fail:
+	kprintf("IOAccelerator: %s\n", error);
+	common->device_status |= VIRTIO_STATUS_FAILED;
+	if (virtio_gpu_reset(common)) {
+		vm_size_t surface_bytes = round_page((vm_size_t)g_virgl_fb.width * g_virgl_fb.height * sizeof(uint32_t));
+		if (g_virgl_fb.base) kmem_free(kernel_map, g_virgl_fb.base, surface_bytes);
+		if (g_virgl_fb.output) kmem_free(kernel_map, g_virgl_fb.output, surface_bytes);
+		if (g_virgl_fb.cursor) kmem_free(kernel_map, g_virgl_fb.cursor,
+		    round_page(VIRGL_CURSOR_TEXTURE_EDGE * VIRGL_CURSOR_TEXTURE_EDGE * sizeof(uint32_t)));
+		if (pixels) {
+			kmem_free(kernel_map, pixels, pixel_bytes);
+		}
+		if (page) {
+			kmem_free(kernel_map, page, PAGE_SIZE);
+		}
+	}
+}
+
+static int
+virtio_gpu_present(struct proc *p, user_addr_t src)
+{
+	if (proc_pid(p) != 1) {
+		return EPERM;
+	}
+	if (!g_virtio_fb.pixels) {
+		return ENODEV;
+	}
+
+	struct darwinos_fb_region region;
+	int error = copyin(src, &region, sizeof(region));
+	if (error) {
+		return error;
+	}
+	uint32_t width = g_virtio_fb.width, height = g_virtio_fb.height;
+	uint32_t pitch = width * sizeof(uint32_t);
+	if (!region.framebuffer || region.framebuffer > UINT64_MAX - (uint64_t)pitch * height ||
+	    region.surface_width != width || region.surface_height != height ||
+	    !region.width || !region.height || region.x >= width || region.y >= height ||
+	    region.width > width - region.x || region.height > height - region.y) {
+		return EINVAL;
+	}
+	if (__atomic_exchange_n(&g_virtio_fb.busy, 1, __ATOMIC_ACQUIRE)) {
+		return EBUSY;
+	}
+	if (g_virtio_fb.failed) {
+		error = EIO;
+		goto done;
+	}
+
+	size_t offset = (size_t)region.y * pitch + region.x * sizeof(uint32_t);
+	if (region.width == width) {
+		error = copyin(region.framebuffer + offset, (void *)(g_virtio_fb.pixels + offset),
+		    (size_t)region.height * pitch);
+	} else {
+		for (uint32_t row = 0; row < region.height && !error; row++, offset += pitch) {
+			error = copyin(region.framebuffer + offset, (void *)(g_virtio_fb.pixels + offset),
+			    region.width * sizeof(uint32_t));
+		}
+	}
+	if (!error) {
+		struct virtio_gpu_rect rect = { region.x, region.y, region.width, region.height };
+		if (!virtio_gpu_update(&g_virtio_fb.queue, rect, pitch)) {
+			g_virtio_fb.failed = TRUE;
+			/* Stop submitting to a timed-out queue. Its DMA pages stay reserved. */
+			virtio_gpu_reset(g_virtio_fb.common);
+			kprintf("IOAccelerator: SkyLight scanout disabled after failed update\n");
+			error = EIO;
+		} else if (++g_virtio_fb.updates <= 8) {
+			kprintf("IOAccelerator: SkyLight update %u: x=%u y=%u %ux%u\n",
+			    g_virtio_fb.updates, region.x, region.y, region.width, region.height);
+		}
+	}
+
+done:
+	__atomic_store_n(&g_virtio_fb.busy, 0, __ATOMIC_RELEASE);
+	return error;
+}
+
+static void
+virgl_cursor_damage(struct virtio_gpu_rect *rect, int32_t x, int32_t y, uint32_t width, uint32_t height)
+{
+	uint32_t right = MAX(rect->x + rect->width, MIN((int32_t)width, x + DARWINOS_FB_CURSOR_EDGE));
+	uint32_t bottom = MAX(rect->y + rect->height, MIN((int32_t)height, y + DARWINOS_FB_CURSOR_EDGE));
+	rect->x = MIN(rect->x, (uint32_t)MAX(x, 0));
+	rect->y = MIN(rect->y, (uint32_t)MAX(y, 0));
+	rect->width = right - rect->x;
+	rect->height = bottom - rect->y;
+}
+
+/* These rectangles are already clipped to the framebuffer. */
+static void
+virgl_union_damage(struct virtio_gpu_rect *a, struct virtio_gpu_rect b)
+{
+	uint32_t right = MAX(a->x + a->width, b.x + b.width);
+	uint32_t bottom = MAX(a->y + a->height, b.y + b.height);
+	a->x = MIN(a->x, b.x);
+	a->y = MIN(a->y, b.y);
+	a->width = right - a->x;
+	a->height = bottom - a->y;
+}
+
+static boolean_t
+virgl_damage_intersects(struct virtio_gpu_rect a, struct virtio_gpu_rect b)
+{
+	return a.x < b.x + b.width && b.x < a.x + a.width &&
+	       a.y < b.y + b.height && b.y < a.y + a.height;
+}
+
+static boolean_t
+virgl_window_buffer(uint64_t ptr, uint32_t stride, uint32_t width, uint32_t height)
+{
+	uint64_t row = (uint64_t)width * sizeof(uint32_t);
+	uint64_t span = (uint64_t)(height - 1) * stride + row;
+	return ptr && !(stride & (sizeof(uint32_t) - 1)) && stride >= row && ptr <= UINT64_MAX - span;
+}
+
+/* Lazy allocation: selector 7 and selector 8 with no window pay no extra DMA memory.
+ * The shader samples only the upper-left logical quadrant. Initialize it explicitly;
+ * never rely on uninitialized host texture memory for transparent padding. */
+static int
+virgl_window_init(const struct virtio_gpu_queue *queue)
+{
+	if (g_virgl_fb.window_ready) return 0;
+	if (kmem_alloc_contig(kernel_map, &g_virgl_fb.window, round_page(VIRGL_WINDOW_BYTES), 0, 0, 0, 0,
+	    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) return ENOMEM;
+	bzero((void *)g_virgl_fb.window, VIRGL_WINDOW_BYTES);
+	const uint32_t view[] = {
+		VIRGL_CREATE(VIRGL_OBJECT_SAMPLER_VIEW, 6), VIRGL_WINDOW_VIEW, VIRGL_LIVE_WINDOW,
+		VIRGL_FORMAT_B8G8R8A8_UNORM, 0, 0, (1U << 3) | (2U << 6) | (3U << 9),
+	};
+	struct virtio_gpu_rect logical = { .width = DARWINOS_FB_WINDOW_MAX_W, .height = DARWINOS_FB_WINDOW_MAX_H };
+	if (!virgl_create_resource(queue, VIRGL_LIVE_WINDOW, g_virgl_fb.window,
+	        VIRGL_WINDOW_TEXTURE_W, VIRGL_WINDOW_TEXTURE_H) ||
+	    !virgl_submit_words(queue, view, sizeof(view) / sizeof(*view)) ||
+	    !virgl_transfer(queue, VIRGL_LIVE_WINDOW, VIRTIO_GPU_CMD_TRANSFER_TO_HOST_3D,
+	        logical, VIRGL_WINDOW_TEXTURE_W, VIRGL_WINDOW_TEXTURE_H)) return EIO;
+	g_virgl_fb.window_ready = TRUE;
+	return 0;
+}
+
+static int
+virgl_live_present(struct proc *p, user_addr_t src, boolean_t extended)
+{
+	if (proc_pid(p) != 1) {
+		return EPERM;
+	}
+	if (!g_virgl_fb.common) {
+		return ENODEV;
+	}
+	struct darwinos_fb_window_layers v2 = {};
+	int error = copyin(src, &v2, extended ? sizeof(v2) : sizeof(v2.cursor_frame));
+	if (error) {
+		return error;
+	}
+	const struct darwinos_fb_layers *layers = &v2.cursor_frame;
+	const struct darwinos_fb_region *frame = &layers->frame;
+	uint32_t width = g_virgl_fb.width, height = g_virgl_fb.height;
+	uint32_t pitch = width * sizeof(uint32_t);
+	if (!frame->framebuffer || frame->framebuffer > UINT64_MAX - (uint64_t)pitch * height ||
+	    frame->surface_width != width || frame->surface_height != height ||
+	    !frame->width || !frame->height || frame->x >= width || frame->y >= height ||
+	    frame->width > width - frame->x || frame->height > height - frame->y) {
+		return EINVAL;
+	}
+	boolean_t cursor = layers->cursor != 0;
+	int32_t cx = layers->cursor_x, cy = layers->cursor_y;
+	uint32_t cw = layers->cursor_width, ch = layers->cursor_height;
+	const size_t cursor_row = DARWINOS_FB_CURSOR_EDGE * sizeof(uint32_t);
+	const size_t cursor_limit = DARWINOS_FB_CURSOR_EDGE * cursor_row;
+	if (cursor && (!layers->underlay || layers->underlay > UINT64_MAX - cursor_limit ||
+	    layers->cursor > UINT64_MAX - cursor_limit || !cw || cw > DARWINOS_FB_CURSOR_EDGE ||
+	    !ch || ch > DARWINOS_FB_CURSOR_EDGE || cx <= -(int32_t)cw || cy <= -(int32_t)ch ||
+	    cx >= (int32_t)width || cy >= (int32_t)height)) {
+		return EINVAL;
+	}
+	boolean_t window = v2.window != 0;
+	struct virtio_gpu_rect win = {};
+	int32_t wx = v2.window_x, wy = v2.window_y;
+	uint32_t ww = v2.window_width, wh = v2.window_height;
+	if (window) {
+		/* Reject off-screen or overflowing geometry before adding signed coordinates. */
+		if (!ww || ww > DARWINOS_FB_WINDOW_MAX_W || !wh || wh > DARWINOS_FB_WINDOW_MAX_H ||
+		    wx <= -(int32_t)ww || wy <= -(int32_t)wh || wx >= (int32_t)width || wy >= (int32_t)height ||
+		    !virgl_window_buffer(v2.window, v2.window_stride, ww, wh) ||
+		    !virgl_window_buffer(v2.window_underlay, v2.window_underlay_stride, ww, wh)) return EINVAL;
+		win.x = (uint32_t)MAX(wx, 0);
+		win.y = (uint32_t)MAX(wy, 0);
+		win.width = (uint32_t)MIN(wx + (int32_t)ww, (int32_t)width) - win.x;
+		win.height = (uint32_t)MIN(wy + (int32_t)wh, (int32_t)height) - win.y;
+	}
+	if (__atomic_exchange_n(&g_virgl_fb.busy, 1, __ATOMIC_ACQUIRE)) {
+		return EBUSY;
+	}
+	if (g_virgl_fb.failed) {
+		error = EIO;
+		goto done;
+	}
+
+	struct virtio_gpu_rect rect = { frame->x, frame->y, frame->width, frame->height };
+	if (!g_virgl_fb.frames) {
+		rect = (struct virtio_gpu_rect){ .width = width, .height = height };
+	} else {
+		if (g_virgl_fb.last_cursor) virgl_cursor_damage(&rect, g_virgl_fb.last_x, g_virgl_fb.last_y, width, height);
+		if (cursor) virgl_cursor_damage(&rect, cx, cy, width, height);
+	}
+	boolean_t upload_window = window && (!g_virgl_fb.last_window ||
+	    v2.window_generation != g_virgl_fb.texture_generation || v2.window != g_virgl_fb.texture_src ||
+	    ww != g_virgl_fb.texture_width || wh != g_virgl_fb.texture_height || v2.window_stride != g_virgl_fb.texture_stride);
+	boolean_t moved = window && (wx != g_virgl_fb.last_window_x || wy != g_virgl_fb.last_window_y);
+	if (g_virgl_fb.last_window && (!window || moved || upload_window))
+		virgl_union_damage(&rect, g_virgl_fb.last_window_rect);
+	boolean_t draw_window = window && (upload_window || moved || virgl_damage_intersects(rect, win));
+	if (draw_window) virgl_union_damage(&rect, win); /* The full quad must never blend over its previous draw. */
+	size_t offset = (size_t)rect.y * pitch + rect.x * sizeof(uint32_t);
+	if (rect.width == width) {
+		error = copyin(frame->framebuffer + offset, (void *)(g_virgl_fb.base + offset), (size_t)rect.height * pitch);
+	} else {
+		for (uint32_t row = 0; row < rect.height && !error; row++, offset += pitch) {
+			error = copyin(frame->framebuffer + offset, (void *)(g_virgl_fb.base + offset), rect.width * sizeof(uint32_t));
+		}
+	}
+	if (error) goto done;
+
+	if (cursor) {
+		int32_t left = MAX(cx, 0), top = MAX(cy, 0);
+		int32_t right = MIN(cx + (int32_t)cw, (int32_t)width);
+		int32_t bottom = MIN(cy + (int32_t)ch, (int32_t)height);
+		for (int32_t y = top; y < bottom; y++) {
+			error = copyin(layers->underlay + (y - top) * cursor_row,
+			    (void *)(g_virgl_fb.base + (size_t)y * pitch + left * sizeof(uint32_t)),
+			    (right - left) * sizeof(uint32_t));
+			if (error) goto done;
+		}
+
+		uint32_t *sprite = (uint32_t *)g_virgl_fb.cursor;
+		bzero(sprite, VIRGL_CURSOR_TEXTURE_EDGE * VIRGL_CURSOR_TEXTURE_EDGE * sizeof(*sprite));
+		for (uint32_t y = 0; y < ch; y++) {
+			uint32_t *row = sprite + y * VIRGL_CURSOR_TEXTURE_EDGE;
+			error = copyin(layers->cursor + y * cw * sizeof(*row), row, cw * sizeof(*row));
+			if (error) goto done;
+			/* Match SkyLight's software fast path for alpha 254. */
+			for (uint32_t x = 0; x < cw; x++) {
+				if ((row[x] >> 24) == 254) row[x] |= 0xff000000;
+			}
+		}
+	}
+
+	/* The cursor underlay includes the CPU Terminal. Uncompose that window second. */
+	const struct virtio_gpu_queue *queue = &g_virgl_fb.queue;
+	struct virtio_gpu_rect upload = {};
+	if (draw_window) {
+		uint32_t local_x = (uint32_t)((int32_t)win.x - wx), local_y = (uint32_t)((int32_t)win.y - wy);
+		for (uint32_t row = 0; row < win.height; row++) {
+			error = copyin(v2.window_underlay + (uint64_t)(local_y + row) * v2.window_underlay_stride +
+			        (size_t)local_x * sizeof(uint32_t),
+			    (void *)(g_virgl_fb.base + (size_t)(win.y + row) * pitch + win.x * sizeof(uint32_t)),
+			    win.width * sizeof(uint32_t));
+			if (error) goto done;
+		}
+	}
+	if (upload_window) {
+		error = virgl_window_init(queue);
+		if (error == EIO) goto failed;
+		if (error) goto done;
+		/* Only the previous and current logical rectangles can contain source pixels.
+		 * Zero overlapping padding when shrinking; never upload the whole 2x atlas. */
+		upload.width = MAX(ww, g_virgl_fb.texture_width);
+		upload.height = MAX(wh, g_virgl_fb.texture_height);
+		for (uint32_t row = 0; row < upload.height; row++) {
+			uint32_t *dst = (uint32_t *)g_virgl_fb.window + (size_t)row * VIRGL_WINDOW_TEXTURE_W;
+			uint32_t copied = 0;
+			if (row < wh) {
+				error = copyin(v2.window + (uint64_t)row * v2.window_stride, dst, ww * sizeof(*dst));
+				if (error) goto done;
+				copied = ww;
+			}
+			bzero(dst + copied, (upload.width - copied) * sizeof(*dst));
+		}
+	}
+	const struct virgl_box box = { rect.x, rect.y, 0, rect.width, rect.height, 1 };
+	const struct virgl_blit blit = {
+		.command = VIRGL_CCMD_BLIT | (VIRGL_BLIT_WORDS << 16), .flags = VIRGL_BLIT_RGBA | VIRGL_BLIT_LINEAR,
+		.dst = { VIRGL_LIVE_OUTPUT, 0, VIRGL_FORMAT_B8G8R8A8_UNORM, box },
+		.src = { VIRGL_LIVE_BASE, 0, VIRGL_FORMAT_B8G8R8A8_UNORM, box },
+	};
+	uint32_t words[sizeof(blit) / sizeof(uint32_t)];
+	bcopy(&blit, words, sizeof(blit));
+	const struct virtio_gpu_rect sprite_rect = { .width = DARWINOS_FB_CURSOR_EDGE, .height = DARWINOS_FB_CURSOR_EDGE };
+	struct virtio_gpu_flush flush = {
+		.header.type = VIRTIO_GPU_CMD_RESOURCE_FLUSH,
+		.rect = rect, .resource = VIRGL_LIVE_OUTPUT,
+	};
+	if ((upload_window && !virgl_transfer(queue, VIRGL_LIVE_WINDOW, VIRTIO_GPU_CMD_TRANSFER_TO_HOST_3D,
+	        upload, VIRGL_WINDOW_TEXTURE_W, VIRGL_WINDOW_TEXTURE_H)) ||
+	    !virgl_transfer(queue, VIRGL_LIVE_BASE, VIRTIO_GPU_CMD_TRANSFER_TO_HOST_3D, rect, width, height) ||
+	    !virgl_submit_words(queue, words, sizeof(words) / sizeof(*words)) ||
+	    (draw_window && !virgl_alpha_draw(queue, VIRGL_WINDOW_VIEW, wx, wy,
+	        DARWINOS_FB_WINDOW_MAX_W, DARWINOS_FB_WINDOW_MAX_H, height)) ||
+	    (cursor && (!virgl_transfer(queue, VIRGL_LIVE_CURSOR, VIRTIO_GPU_CMD_TRANSFER_TO_HOST_3D, sprite_rect,
+	    VIRGL_CURSOR_TEXTURE_EDGE, VIRGL_CURSOR_TEXTURE_EDGE) || !virgl_alpha_draw(queue, VIRGL_CURSOR_VIEW, cx, cy,
+	        DARWINOS_FB_CURSOR_EDGE, DARWINOS_FB_CURSOR_EDGE, height))) ||
+	    !virtio_gpu_request(queue, &flush, sizeof(flush), VIRTIO_GPU_RESP_OK_NODATA, sizeof(flush.header))) {
+		goto failed;
+	}
+	if (draw_window && !g_virgl_fb.window_reported) {
+		kprintf("IOAccelerator: SkyLight VirGL Terminal layer active layer_rect=%u,%u %ux%u\n",
+		    win.x, win.y, win.width, win.height);
+		g_virgl_fb.window_reported = TRUE;
+	}
+	g_virgl_fb.last_window = window;
+	if (window) {
+		g_virgl_fb.last_window_rect = win;
+		g_virgl_fb.last_window_x = wx;
+		g_virgl_fb.last_window_y = wy;
+	}
+	if (upload_window) {
+		g_virgl_fb.texture_generation = v2.window_generation;
+		g_virgl_fb.texture_src = v2.window;
+		g_virgl_fb.texture_stride = v2.window_stride;
+		g_virgl_fb.texture_width = ww;
+		g_virgl_fb.texture_height = wh;
+	}
+	g_virgl_fb.last_cursor = cursor;
+	g_virgl_fb.last_x = cx;
+	g_virgl_fb.last_y = cy;
+	g_virgl_fb.frames++;
+	if (g_virgl_fb.readback) {
+		struct virtio_gpu_rect full = { .width = width, .height = height };
+		if (!virgl_transfer(queue, VIRGL_LIVE_OUTPUT, VIRTIO_GPU_CMD_TRANSFER_FROM_HOST_3D, full, width, height)) {
+			goto failed;
+		}
+		if (window) {
+			kprintf("IOAccelerator: SkyLight VirGL frame %u readback GPA=0x%llx bytes=%zu rect=%u,%u %ux%u window=terminal layer_rect=%u,%u %ux%u\n",
+			    g_virgl_fb.frames, kvtophys(g_virgl_fb.output), (size_t)pitch * height, rect.x, rect.y,
+			    rect.width, rect.height, win.x, win.y, win.width, win.height);
+		} else {
+			kprintf("IOAccelerator: SkyLight VirGL frame %u readback GPA=0x%llx bytes=%zu rect=%u,%u %ux%u window=none\n",
+			    g_virgl_fb.frames, kvtophys(g_virgl_fb.output), (size_t)pitch * height,
+			    rect.x, rect.y, rect.width, rect.height);
+		}
+	}
+	goto done;
+
+failed:
+	g_virgl_fb.failed = TRUE;
+	virtio_gpu_reset(g_virgl_fb.common);
+	kprintf("IOAccelerator: SkyLight VirGL disabled after a failed frame\n");
+	error = EIO;
+done:
+	__atomic_store_n(&g_virgl_fb.busy, 0, __ATOMIC_RELEASE);
+	return error;
 }
 
 struct fb_present_args {
@@ -614,7 +1592,15 @@ fb_present(struct proc *p, struct fb_present_args *uap, int32_t *retval)
 	uint64_t t_now, c0, c1;
 	static uint64_t t_last = 0;
 
-	(void)p;
+	if (width == DARWINOS_FB_VIRTIO_PRESENT && height == DARWINOS_FB_VIRTIO_PRESENT && stride == 0) {
+		*retval = 0;
+		return virtio_gpu_present(p, src);
+	}
+	if ((width == DARWINOS_FB_VIRGL_PRESENT || width == DARWINOS_FB_VIRGL_WINDOW_PRESENT) &&
+	    height == width && stride == 0) {
+		*retval = 0;
+		return virgl_live_present(p, src, width == DARWINOS_FB_VIRGL_WINDOW_PRESENT);
+	}
 
 	unsigned int y_offset = (stride >> 16) & 0xffff;
 	stride = stride & 0xffff;
@@ -676,104 +1662,18 @@ fb_present(struct proc *p, struct fb_present_args *uap, int32_t *retval)
 		return error;
 	}
 
-	/* Command 2: IOAccelerator Device Info Query */
+	/* Command 2: Report the last VirtIO transport probe. */
 	if (width == 2 && height == 2) {
-		IOAccelDeviceInfo info;
-		bzero(&info, sizeof(info));
-		info.pci_vendor = VIRTIO_PCI_VENDOR;
-		info.pci_device = VIRTIO_PCI_DEVICE_GPU;
-		info.bar0_phys = g_ioaccel.bar0_phys;
-		info.bar2_phys = g_ioaccel.bar2_phys;
-		info.bar4_phys = g_ioaccel.bar4_phys;
-		info.num_queues = g_ioaccel.initialized ? g_ioaccel.common_cfg->num_queues : 0;
-		info.queue_size = g_ioaccel.q_size;
-		info.venus_supported = g_ioaccel.venus_supported;
-		info.is_active = g_ioaccel.initialized;
-
-		kprintf("IOAccelerator [USERCLIENT]: MTLIOAccelDevice queried device info! (active=%u, venus=%u, BAR4=0x%08x)\n",
-		    info.is_active, info.venus_supported, info.bar4_phys);
-
 		if (src != 0) {
-			error = copyout(&info, src, sizeof(info));
+			error = copyout(&g_ioaccel, src, sizeof(g_ioaccel));
 		}
 		*retval = 0;
 		return error;
 	}
 
-	/* Command 3: IOAccelContextSubmitCommandBuffer (Hardware 3D Execution) */
+	/* No 3D context is created by the boot-time display probe. */
 	if (width == 3 && height == 3) {
-		uint32_t cmd_size = (uint32_t)stride;
-		if (cmd_size == 0 || cmd_size > 32768) {
-			return EINVAL;
-		}
-
-		struct {
-			uint32_t type;
-			uint32_t flags;
-			uint64_t fence_id;
-			uint32_t ctx_id;
-			uint32_t padding;
-			uint32_t size;
-			uint32_t pad;
-		} __attribute__((packed)) submit_hdr;
-
-		bzero(&submit_hdr, sizeof(submit_hdr));
-		submit_hdr.type = 0x0207; /* VIRTIO_GPU_CMD_SUBMIT_3D = 0x0207 */
-		submit_hdr.ctx_id = 1;
-		submit_hdr.size = cmd_size;
-
-		uint8_t *dma_ptr = (uint8_t *)g_ioaccel.dma_virt;
-		bcopy(&submit_hdr, dma_ptr, sizeof(submit_hdr));
-
-		error = copyin(src, dma_ptr + sizeof(submit_hdr), cmd_size);
-		if (error != 0) {
-			return error;
-		}
-
-		uint32_t total_req_len = (uint32_t)sizeof(submit_hdr) + cmd_size;
-
-		g_ioaccel.desc[0].addr = g_ioaccel.dma_phys;
-		g_ioaccel.desc[0].len = total_req_len;
-		g_ioaccel.desc[0].flags = 1; /* VRING_DESC_F_NEXT */
-		g_ioaccel.desc[0].next = 1;
-
-		g_ioaccel.desc[1].addr = g_ioaccel.dma_phys + 32768;
-		g_ioaccel.desc[1].len = 24;
-		g_ioaccel.desc[1].flags = 2; /* VRING_DESC_F_WRITE */
-		g_ioaccel.desc[1].next = 0;
-
-		__asm__ volatile("clflush (%0)" : : "r"(&g_ioaccel.desc[0]) : "memory");
-		__asm__ volatile("clflush (%0)" : : "r"(&g_ioaccel.desc[1]) : "memory");
-		__asm__ volatile("clflush (%0)" : : "r"(dma_ptr) : "memory");
-		__asm__ volatile("clflush (%0)" : : "r"(dma_ptr + sizeof(submit_hdr)) : "memory");
-		__asm__ volatile("clflush (%0)" : : "r"(dma_ptr + 32768) : "memory");
-
-		uint16_t avail_idx = g_ioaccel.avail->idx;
-		g_ioaccel.avail->ring[avail_idx % g_ioaccel.q_size] = 0;
-		__sync_synchronize();
-		g_ioaccel.avail->idx = avail_idx + 1;
-		__sync_synchronize();
-		__asm__ volatile("clflush (%0)" : : "r"(g_ioaccel.avail) : "memory");
-
-		*g_ioaccel.notify_addr = 0;
-		__sync_synchronize();
-		(void)g_ioaccel.common_cfg->device_status;
-
-		int timeout = 500;
-		while (g_ioaccel.used->idx == g_ioaccel.last_used_idx && --timeout > 0) {
-			delay(10);
-			(void)g_ioaccel.common_cfg->device_status;
-		}
-		g_ioaccel.last_used_idx = g_ioaccel.used->idx;
-
-		uint32_t *resp = (uint32_t *)(dma_ptr + 32768);
-		if (fb_present_frames <= 5 || (fb_present_frames % 60) == 0) {
-			kprintf("IOAccelerator [SUBMIT_3D]: bytes=%u, resp=0x%04x, used_idx=%u\n",
-			    cmd_size, resp[0], g_ioaccel.used->idx);
-		}
-
-		*retval = 0;
-		return 0;
+		return ENOTSUP;
 	}
 
 	/* Command 4: IOAccelGetMousePosition / PS/2 Cursor Query (Zero Latency) */

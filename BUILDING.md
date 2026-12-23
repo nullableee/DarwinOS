@@ -1,155 +1,187 @@
-# BUILDING.md — честное состояние сборки darwinOS (fork)
+# Сборка и запуск DarwinOS
 
-> Статус: **сборка не воспроизводима из чистого клона**. Документ фиксирует то,
-> что реально есть в репозитории, и то, чего в нём нет. Не подавайте команды ниже
-> как гарантированно рабочие, пока Phase 0 из `FORK_ROADMAP.md` не завершён.
+## Запуск в QEMU
 
-## 1. Что есть в репозитории
-
-- Корневой `Makefile` написан под **bmake** (синтаксис `.if`, `.CURDIR`, `:tA`),
-  а не под GNU make. Единственный верхний target — `world`:
-  ```make
-  world: version Developer Kernel Libraries/libfirehose_kernel Libraries BSD
-  ```
-  Результат собирается в `../build` (`ROOT_BINARY_DIR = ${ROOT_SOURCE_DIR}/../build`).
-- `BSD/share/mk/` — большая система make-файлов, унаследованная от FreeBSD/ravynOS.
-- `Developer/Default.xctoolchain/` — исходники LLVM/clang и вспомогательных инструментов.
-- `Developer/ravynOS.sdk/`, `Developer/ravynOS.platform/` — исходники SDK/platform.
-- `CoreServices/WindowServer/Makefile` собирает WindowServer через `rvn.app.mk`,
-  `SYSROOT=--sysroot=${RAVYN_SDKROOT} -B${TOOLS}`, Objective-C ARC и библиотеки
-  AppKit/Foundation/CoreGraphics/Onyx2D.
-- `ISO/build.sh` — FreeBSD-скрипт сборки live-CD: требует root, `mdconfig`,
-  `zpool`, `makefs`, `mkuzip`, пакеты `base.txz`, `kernel.txz`, `ravynOS.txz`.
-
-## 2. Чего НЕТ (главные блокеры)
-
-| Отсутствует | Где ожидалось | Комментарий |
-|---|---|---|
-| `disk.img` / готовый образ | `README.md` (QEMU quick start) | Нет ни в репозитории, ни в Releases. Запустить «как в README» нельзя. |
-| `/mnt/c/Users/antonov/AppData/Local/Temp/opencode/*.sh` | `docs/DEVELOPMENT.md` | Скрипты сборки Metal/WindowServer/App/пакетирования есть только на машине автора. |
-| `version.txt` | `tools/build.sh`, `ISO/build.sh` | Файла в корне нет. |
-| `Makefile.ravynOS` | `tools/build.sh` (target `system`) | В репозитории отсутствует. |
-| `share/mk/*` в корне | `tools/build.sh` | Есть только `BSD/share/mk`. |
-| `buildworld`, `buildkernel`, `kext`, `prelink` targets | `tools/build.sh` | В корневом `Makefile` их нет; только `world`. Скрипт устарел. |
-| CI workflows | `.github/workflows` | В форке добавлен `smoke.yml`: хост-проверки Metal (`host_smoke.sh`, `host_window.sh`, headless SDL-презентация) и `DMIHelper`. Полная сборка ОС не проверяется. |
-
-## 3. Ожидаемое окружение (по Makefile и скриптам)
-
-Для FULL build (не проверено на чистой машине):
-
-- **Хост:** FreeBSD предпочтительнее (для ISO/ZFS-части); Linux — только с оговорками.
-- `bmake` (на FreeBSD `make`), `cmake`, `ninja` или `gmake`, Python 3.8+, `zsh`.
-- Clang/LLVM + `ld64`/`lld`, способные таргетить `x86_64-apple-darwin*`.
-- SDK из `Developer/ravynOS.sdk` и toolchain из `Developer/Default.xctoolchain`.
-- Для ISO: root, ZFS (`zpool`, `zfs`), `mdconfig`, `makefs`, `mkuzip`, `tar` с xz.
-- Для запуска: `qemu-system-x86_64`, OVMF (`OVMF_CODE_4M.fd`, `OVMF_VARS.fd`), 8 ГБ RAM.
-
-Локально на этой машине (`Arch Linux`) на момент написания **нет** `bmake` и QEMU,
-поэтому полная сборка не запускалась.
-
-## 4. Что можно сделать уже сейчас
-
-### 4.1 Проверить, что дерево цело
+Проверено на x86‑64 Linux с QEMU/TCG и OVMF. SkyLight WindowServer работает с программным рендерингом и framebuffer UEFI. По умолчанию QEMU запрашивает 1280×800. Для режима 1920×1200 задайте `DARWINOS_RESOLUTION=1920x1200` и соберите Recovery из текущего SkyLight, который масштабирует координаты мыши под размеры framebuffer. С пересобранным ApplePS2Controller курсор двигается, а `T` открывает встроенный терминал Recovery. Приложение Install darwinOS падает с `SIGABRT` при вызове `objc_alloc_init` для `NSAutoreleasePool`.
 
 ```bash
-cd /home/spotlight/DarwinOS-fork
-git status --short --branch
-git fsck --no-dangling
+# С окном GTK и уже подготовленными файлами в build/qemu
+QEMU_DISPLAY=gtk ./tools/boot/qemu.sh run
+
+# Для запуска без окна или для доступа к монитору QEMU
+./tools/boot/qemu.sh run
+QEMU_MONITOR=stdio ./tools/boot/qemu.sh run
 ```
 
-### 4.2 Посмотреть синтаксис верхнего уровня (потребуется bmake)
+Для окна нужен модуль `gtk` в выводе `qemu-system-x86_64 -display help`. На Arch Linux его предоставляет пакет [qemu-ui-gtk](https://archlinux.org/packages/extra/x86_64/qemu-ui-gtk/). Скрипт также поддерживает локально распакованный модуль в `build/qemu-ui/root/usr/lib/qemu` и его библиотеки в `build/qemu-ui/root/usr/lib`. Версия модуля должна совпадать с версией QEMU.
+
+В Wayland-сессии с доступным XWayland скрипт запускает GTK через X11 для работы захвата PS/2-мыши. В оконном режиме `Ctrl+Alt+G` освобождает ввод, а `Ctrl+Alt+F` переключает полноэкранный режим. Если окно удерживает ввод, выполните `./tools/boot/qemu.sh stop` из другого терминала с тем же `DARWINOS_VM_DIR`. Команда завершает QEMU через локальный монитор. Для неё нужен монитор по умолчанию, без переопределения `QEMU_MONITOR`.
+
+Серийный лог пишется в `build/qemu/serial.log`. Строка `WindowServer: service com.darwinos.WindowServer ready` подтверждает запуск сервиса внутри гостя. В мониторе QEMU команда `screendump build/qemu/recovery.ppm` сохраняет кадр.
+
+### Подготовка файлов VM
+
+Нужны QEMU для x86‑64, пара файлов OVMF, GNU-EFI 4.x, GCC, GNU binutils, CMake, Git, `patch`, Python 3, `sfdisk`, `flock`, `mkfs.hfsplus` и работающий `plktool`. Проверены [Linux-инструментарий ravynOS `linux_tc_0.2`](https://github.com/ravynsoft/ravynos/releases/tag/linux_tc_0.2) и [OpenCFLite](https://github.com/gerickson/opencflite) с ABI `libCoreFoundation.so.635`. Если OpenCFLite установлен отдельно, укажите каталог его библиотек через `LD_LIBRARY_PATH` при запуске `prepare`.
 
 ```bash
-bmake -n world
+GNU_EFI_DIR=/usr \
+PLKTOOL=/path/to/Default.xctoolchain/usr/bin/plktool \
+./tools/boot/qemu.sh prepare
+
+./tools/boot/qemu.sh run
 ```
 
-> Ожидаемый результат сейчас: ошибки из-за отсутствующих external toolchain/SDK
-> или неверного `MACHINE`. Это нормально и является частью Phase 0.
+`GNU_EFI_DIR` должен содержать `include/efi` и `lib/crt0-efi-x86_64.o`, `lib/elf_x86_64_efi.lds`, `lib/libefi.a`, `lib/libgnuefi.a`. `PLKTOOL` и `MKFS_HFSPLUS` можно опустить, когда программы доступны через `PATH`. Если путь к OVMF отличается от стандартных в Arch Linux и Debian/Ubuntu, передайте `OVMF_CODE` и `OVMF_VARS` для одной версии прошивки.
 
-### 4.3 Разработка компонентов без загрузки OC (рекомендуемый путь)
+`prepare` берёт зафиксированную ревизию [PureDarwin xnu-loader](https://github.com/PureDarwin/xnu-loader/tree/8295cd89c184785896d007d0554b398d22d8e32f), применяет [патч для DarwinOS](tools/boot/xnu-loader.patch) и собирает EFI-приложение. Для работы без загрузки исходников укажите `XNU_LOADER_SRC` с локальной копией, содержащей нужный коммит. Патч сохраняет 64-битный режим EFI при входе в XNU, размещает загрузочные структуры выше kernelcache и передаёт ACPI RSDP в формате, который читает драйвер из этого дерева.
 
-Phase 1 `FORK_ROADMAP.md` предполагает хост-стенд для WindowServer. Он не требует
-ни XNU, ни ZFS, ни ISO и позволяет итеративно править
-`CoreServices/WindowServer/*.m`, `Frameworks/Metal/src/mtl_raster.c`.
+`plktool` предварительно линкует **хранящиеся в Git** ядро `Kernel/xnu/sym/kernel`, `System.kext` и драйверы из `Kernel/Extensions`. QEMU загружает результат с виртуального EFI-диска. Корневой HFS+ том создаётся в `build/qemu/root.img` без loop-устройств и root-доступа. При старте ядро распаковывает на него встроенную пользовательскую систему, затем `mtlinit` запускает WindowServer как PID 1.
 
-Проверенные хост-команды (Linux, только `cc` + `libm` + `libdl`):
+`prepare` переиспользует существующий корневой образ. Для независимой VM задайте новый `DARWINOS_VM_DIR` в обеих командах.
+
+### Пересборка драйвера мыши для Recovery
+
+Перед `prepare` можно собрать исправленный ApplePS2Controller:
 
 ```bash
-# Сцена с текстурами, blending, depth, линиями и точками -> build/frames/frame{0,1}.ppm
+./tools/boot/build_ps2_kext.sh
+```
+
+Скрипт использует `clang++`, `ld64` и SDK из путей `bmake`. Можно задать `DARWINOS_TOOLCHAIN`, `DARWINOS_SDKROOT` и `DARWINOS_LD64` явно. На Arch для линковки проверен `ld64` из релиза ravynOS `linux_tc_0.2`. Локально собранный `ld64` с GCC 16 упал на проверке границ `std::vector`. `prepare` берёт свежий драйвер из каталога VM, если он там есть. Сохранённый в Git драйвер оставляет PS/2-мышь выключенной на этом пути загрузки.
+
+### Сборка Recovery из текущего SkyLight
+
+`DARWINOS_RECOVERY=1` при запуске `prepare` собирает C-версию SkyLight и программный Metal с теми же библиотеками, которые загружает гость. Скрипт обновляет архив Recovery в копии ядра и затем передаёт эту копию в `plktool`. В архиве для разработки место старого установщика занимает новый WindowServer. Для проверки используйте отдельный `DARWINOS_VM_DIR`.
+
+`DARWINOS_DATA_DISK=/path/to/data.img` при `run` подключает отдельный raw-образ как второй SATA-диск. Disk Utility показывает устройства и разделы из `/dev`. **Mount** открывает HFS+ раздел в режиме чтения, **Unmount** отключает том, а **View → Rescan Devices** обновляет список. Команда `diskutil list` во встроенном терминале показывает те же устройства. Форматирование, изменение таблицы разделов и установка системы пока недоступны.
+
+```bash
+DARWINOS_VM_DIR="$PWD/build/qemu-disk" DARWINOS_RECOVERY=1 ./tools/boot/qemu.sh prepare
+DARWINOS_VM_DIR="$PWD/build/qemu-disk" DARWINOS_DATA_DISK=/path/to/data.img \
+QEMU_DISPLAY=gtk ./tools/boot/qemu.sh run
+```
+
+### Тестовые диски GPT
+
+`make_test_disk.sh` создаёт новый raw-образ с разделом EFI/FAT32 на 128 МиБ и томом HFS+ на 1 ГиБ. Нужны `mtools`, `sfdisk` и `mkfs.hfsplus`. С одним аргументом скрипт создаёт пустые файловые системы для тестов Disk Utility. Если передать каталог подготовленной VM, скрипт также помещает загрузчик, ядро и `boot-args.txt` с UUID HFS+ раздела в EFI. При загрузке ядро распаковывает встроенный Recovery на HFS+ том.
+
+```bash
+./tools/boot/make_test_disk.sh build/qemu-disk/gpt-test.img
+./tools/boot/make_test_disk.sh build/qemu-disk/boot-test.img build/qemu-disk
+
+DARWINOS_VM_DIR="$PWD/build/qemu-target" DARWINOS_RESOLUTION=1920x1200 \
+DARWINOS_DATA_DISK="$PWD/build/qemu-disk/gpt-test.img" QEMU_DISPLAY=gtk \
+./tools/boot/qemu.sh run-target "$PWD/build/qemu-disk/boot-test.img"
+```
+
+### Проверка очереди VirtIO-GPU
+
+`relink_xnu.py` перелинковывает сохранённые в репозитории объекты x86‑64 RELEASE с текущим `kern_metal_bringup.c`. Скрипт также собирает объект firehose и переносит архив Recovery из сохранённого ядра. Это позволяет проверять изменения графического транспорта до полной сборки XNU. Для линковки можно указать те же `DARWINOS_TOOLCHAIN`, `DARWINOS_SDKROOT` и `DARWINOS_LD64`, что и для сборки Recovery.
+
+```bash
+mkdir -p build/qemu-gpu
+python3 tools/boot/relink_xnu.py build/qemu-gpu/kernel
+DARWINOS_VM_DIR="$PWD/build/qemu-gpu" DARWINOS_RECOVERY=1 \
+DARWINOS_KERNEL="$PWD/build/qemu-gpu/kernel" ./tools/boot/qemu.sh prepare
+DARWINOS_VM_DIR="$PWD/build/qemu-gpu" DARWINOS_VIRTIO_GPU=1 ./tools/boot/qemu.sh run
+```
+
+`prepare` использует зависимости из раздела подготовки VM. `DARWINOS_VIRTIO_GPU=1` добавляет второе видеоустройство `virtio-gpu-pci`, сохраняя загрузочный VGA. Если устройство поставляется отдельным модулем QEMU, установите модуль для той же версии QEMU или укажите его каталог через `QEMU_MODULE_DIR`. `QEMU_ACCEL=kvm` можно задать при наличии `/dev/kvm`.
+
+Успешный `GET_DISPLAY_INFO` пишет `command=0x0100 response=0x1101 used_idx=1 length=408` в `serial.log`. При запуске с `DARWINOS_VIRTIO_GPU=1` ядро сбрасывает тестовую очередь после ответа.
+
+Для вывода тестового рисунка 640×480 установите `DARWINOS_VIRTIO_SCANOUT=1` при запуске `qemu.sh run`. Если используется `run-target`, задайте эту переменную и при создании образа через `make_test_disk.sh`, чтобы записать `virtio_scanout=1` в `boot-args.txt`. Recovery остаётся на экране VGA/GOP. Для снимка отдельного экрана запустите QEMU с `QEMU_MONITOR=stdio` и выполните в мониторе:
+
+```text
+screendump /tmp/virtio.ppm darwinos-virtio-gpu 0
+```
+
+Чтобы выводить реальные кадры Recovery, задайте `DARWINOS_VIRTIO_SKYLIGHT=1` при `qemu.sh run`. Для `run-target` задайте эту же переменную при создании образа через `make_test_disk.sh` и при запуске. Режим требует перелинкованного ядра и `DARWINOS_RECOVERY=1` при сборке. VirtIO использует разрешение экрана GOP. SkyLight подаёт полные кадры при перерисовке, а при движении курсора передаёт ограничивающий прямоугольник. Вывод GOP работает параллельно, композитинг выполняется на CPU.
+
+### Проверка композитинга VirGL
+
+`DARWINOS_VIRGL_TEST=1` добавляет `virtio-gpu-gl-pci` и включает тест при загрузке перелинкованного ядра. Для `run-target` задайте переменную и при создании образа. Нужны модули VirtIO GPU GL и EGL Headless для установленной версии QEMU, `virglrenderer` и доступ к DRM render node. При необходимости укажите его через `QEMU_DISPLAY=egl-headless,rendernode=/dev/dri/renderD128`.
+
+Тест загружает две текстуры и сравнивает два результата с CPU-эталоном. Сначала он накладывает непрозрачный прямоугольник через VirGL `BLIT`. Затем рисует текстурированный прямоугольник через шейдеры и blend state для альфы 0, 128 и 255. Успех подтверждают строки `VirGL composite matches all 1024 CPU reference pixels` и `VirGL alpha draw matches 1024 CPU reference pixels`. Recovery продолжает работать через GOP. Обычный вывод SkyLight через VirtIO 2D запускается без `DARWINOS_VIRGL_TEST`.
+
+### Реальные кадры SkyLight через VirGL
+
+`DARWINOS_VIRGL_SKYLIGHT=1` включает отдельные текстуры фона и курсора. SkyLight передаёт CPU-композит, спрайт и сохранённую подложку курсора; ядро восстанавливает фон без курсора, GPU копирует повреждённую область и накладывает курсор через шейдер с alpha blending. Растеризация интерфейса остаётся на CPU; GPU дополнительно умеет компоновать отдельно экспортируемую поверхность Terminal (см. ниже). GOP продолжает выводить программный эталон. Для частичных обновлений используется BLIT 1:1 с линейным фильтром: он обходит путь `glCopyImageSubData` в virglrenderer, который не учитывает `Y_0_TOP` у прямоугольников.
+
+В режиме `DARWINOS_VIRGL_READBACK=1` ядро дополнительно делает readback каждого кадра. Подготовьте новый образ из VM с перелинкованным ядром и Recovery, задав обе переменные (для `run-target` гостевые boot-args сохраняются в самом образе):
+
+```bash
+DARWINOS_VIRGL_SKYLIGHT=1 DARWINOS_VIRGL_READBACK=1 \
+./tools/boot/make_test_disk.sh build/qemu-gpu/live-test.img build/qemu-gpu
+
+DARWINOS_VM_DIR="$PWD/build/qemu-gpu/live" DARWINOS_VIRGL_SKYLIGHT=1 \
+QEMU_ACCEL=kvm QEMU_DISPLAY=egl-headless,rendernode=/dev/dri/renderD128 \
+DARWINOS_RESOLUTION=1920x1200 ./tools/boot/qemu.sh run-target "$PWD/build/qemu-gpu/live-test.img"
+```
+
+В другом терминале, пока тестовая VM работает и терминал Recovery ещё закрыт, запустите (требуется Python Pillow):
+
+```bash
+python3 tools/boot/verify_virgl_live.py build/qemu-gpu/live --corners --save
+```
+
+Тест проверяет попиксельно весь RGB-кадр относительно GOP после загрузки, перемещения курсора, всех четырёх углов с частичным клиппингом и открытия Terminal. Допуск аппаратного округления — 1 на канал. На проверенной сборке (1920×1200) все 11 кадров совпали без единого отличия; отдельный тест VirGL с несимметричной по Y текстурой также подтвердил 1024 из 1024 пикселей для BLIT и alpha draw (максимальная ошибка 0). Отдельно проверены отказ VirGL на устройстве без GL (GOP, курсор и Terminal работают) и обычный режим VirtIO 2D (все три кадра совпали с GOP). Readback предназначен только для диагностики, для замеров скорости его следует выключать. После теста остановите выделенную VM через `DARWINOS_VM_DIR="$PWD/build/qemu-gpu/live" ./tools/boot/qemu.sh stop`.
+
+### Композиция окна Terminal на VirGL
+
+В режиме Recovery отдельная поверхность `g_term_window_pixels` (реальные текст, декорации, тень и текстовый курсор) может быть передана в ядро через расширенный вызов framebuffer 535, selector 8. GPU восстанавливает подложку, рисует окно с source-over и затем курсор мыши. Текстура кэшируется по поколению содержимого и не загружается заново при одном лишь перемещении окна. Селектор 7 и полный программный кадр сохранены: при неподдерживаемом ABI, слишком большом окне, наложении меню/других панелей или иных неподходящих условиях используется обычный путь. Это пока проверка композиции одной настоящей поверхности, а не аппаратная растеризация приложений или всего WindowServer.
+
+На свежей выделенной VM с `DARWINOS_VIRGL_READBACK=1`, закрытым Terminal и разрешением 1920×1200:
+
+```bash
+python3 -B tools/boot/verify_virgl_window.py build/qemu-gpu/live --save
+```
+
+Проверка требует запись `window=terminal layer_rect=...` в журнале того самого кадра, а не только визуальное совпадение, и проверяет открытие, перемещение и перекрытие курсором, ввод текста, перетаскивание и освобождение старой области, закрытие окна. GOP остаётся независимым CPU-эталоном. После теста VM нужно остановить; следующий тест запускать на новом образе.
+
+Для замера времени создайте новый образ с `DARWINOS_VIRGL_SKYLIGHT=1`, но без `DARWINOS_VIRGL_READBACK`. Сравнивайте на той же машине KVM, разрешении и окружении QEMU с GOP-образом без boot-аргумента `virgl_skylight=1`; запускайте VM последовательно. С готовой VM, когда Terminal закрыт:
+
+```bash
+python3 -B tools/boot/measure_recovery_latency.py build/qemu-gpu/live --repeats 9 --json build/qemu-gpu/live/timing.json
+```
+
+Замер отсчитывает хостовое время от HMP-инъекции T до изменения пикселя в GOP VRAM (поллинг 2 мс), а не задержку физического монитора или FPS. Гостевой таймер композиции отдельно не калиброван. При зеркальном CPU/GOP-выводе программная отрисовка окна сохраняется и отправка кадра GPU добавляет работу; это не замер GPU-only режима. Успешная первая отрисовка окна даже без readback подтверждается строкой `SkyLight VirGL Terminal layer active layer_rect=...`.
+
+Проверка 1920×1200: все 9 полноэкранных кадров при открытии Terminal, движении курсора, перетаскивании, вводе и закрытии совпали по RGB с GOP (максимальная ошибка 0). Сопоставимый последовательный замер на Arch Linux, KVM, EGL headless (один холодный + девять тёплых открытий, readback выключен):
+
+| Режим | Медиана тёплого открытия, мс | Минимум–максимум, мс |
+| --- | ---: | ---: |
+| GOP (текущая сборка) | 17,8 | 9,8–24,0 |
+| VirGL с отдельным окном Terminal + зеркальный GOP | 31,8 | 22,4–41,9 |
+| VirGL только с отдельным курсором (предыдущая сборка) | 28,4 | 18,7–32,4 |
+
+Текущий диагностический путь медленнее GOP; это подтверждение корректного GPU-композитинга реального окна, а не выигрыш в производительности. Следующий шаг — GPU-first вывод без дублирующей CPU-композиции и без копирования полного фона на каждый ввод, с отдельной проверкой CPU-резерва.
+
+
+
+
+## Сборка из исходников
+
+Полная сборка из чистого клона пока не проверена. Первая попытка на Arch Linux с частично собранным toolchain в `../build` остановилась в `bmake -j6 Kernel`. `xcrun` находит SDK, но ищет toolchain в `Developer/Toolchains`, тогда как сборка поместила его внутрь платформы. `libfirehose_kernel` также требует архивы `libplatform` и `libkernel`, а цель сборки `compiler_rt` через `Libraries all` дошла до линковки libc++ без `libSystem`. Шаги сборки ядра и подготовки SDK сейчас пересекаются.
+
+| Каталог | Роль в дереве |
+| --- | --- |
+| `Developer/` | Хостовый LLVM/clang, cctools, `xcbuild`, SDK, инструменты сборки Mach‑O. |
+| `Kernel/` | XNU 19.6, IOKit и kext’ы. Здесь находятся исходники и сохранённые результаты прошлой сборки. |
+| `Libraries/`, `BSD/`, `GNU/` | `dyld`, `libSystem`, Objective‑C runtime, утилиты и исходники `launchd`. |
+| `Frameworks/`, `PrivateFrameworks/` | Cocoa, AppKit, Foundation, CoreGraphics, Metal и сопутствующие библиотеки. |
+| `CoreServices/`, `SysApps/`, `SystemLibrary/` | Две реализации оконного сервера, приложения, системные ресурсы и настройки. Загруженный payload содержит C-реализацию из `CoreServices/SkyLight`. |
+| `ISO/`, `installravynos/`, `tools/build.sh` | Унаследованные сценарии установки и упаковки. ISO использует FreeBSD loader, UFS и ZFS. Подготовка QEMU выше использует UEFI, XNU и HFS+. |
+
+`make` верхнего уровня должен быть BSD make (`bmake` в Linux). Команда сборки дерева в текущем Makefile — `bmake world`. В `tools/build.sh` остались ссылки на `version.txt`, `Makefile.ravynOS` и цели, которых в корневом Makefile нет. Сведения о происхождении компонентов собраны в [PROVENANCE.md](PROVENANCE.md).
+
+## Отдельные проверки Metal на хосте
+
+```bash
 ./Frameworks/Metal/tests/host_smoke.sh
-
-# Окно в стиле macOS через программный Metal fallback -> build/window.ppm
 ./Frameworks/Metal/tests/host_window.sh
-```
-
-`host_window.sh` собирает `test_window.c` + `mtl_raster.c` + `mtl_core.c` +
-`mtl_command.c`, рисует текстурированный quad с alpha blending (скруглённые
-углы, titlebar, traffic lights, тень) в `1280x800` BGRA8 и сам проверяет, что
-центр кадра — окно, а угол — фон. Это offscreen-рендер в PPM, без VM, XNU,
-Mach IPC и композитора.
-
-### 4.4 Настоящее окно на хосте через SDL2 (опционально)
-
-`host_window_sdl.sh` собирает тот же `test_window.c` с `-DUSE_SDL2`, открывает
-обычное окно рабочего стола (Wayland или X11) и показывает кадры, которые
-программный Metal-фоллбэк отдаёт через `mtl_command_buffer_present()` →
-`mtl_set_present_handler()`. Это хост-оболочка презентации, а не
-`CoreServices/WindowServer`: XNU, Mach IPC и системный композитор не
-участвуют. SDL2 в репозиторий не вендорится, нужен системный пакет
-(`libsdl2-dev` в Debian/Ubuntu, `sdl2` в Arch/Homebrew; лицензия zlib).
-
-```bash
-# Открыть окно (ESC или Q — выход; анимация «плавающего» окна включена)
-./Frameworks/Metal/tests/host_window_sdl.sh
-
-# Без анимации / автоматический выход после N кадров
-./Frameworks/Metal/tests/host_window_sdl.sh --static
-./Frameworks/Metal/tests/host_window_sdl.sh --frames 180
-
-# Headless-проверка для CI (драйвер dummy, реального дисплея не нужно)
 SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy \
   ./Frameworks/Metal/tests/host_window_sdl.sh --frames 3
-
-# Offscreen PPM через ту же SDL-сборку
-./Frameworks/Metal/tests/host_window_sdl.sh --ppm /tmp/window.ppm
 ```
 
-Проверено локально (2026-12-20): драйверы `wayland` (1280x800, 180 кадров),
-`x11` (1280x800, 60 кадров) и `dummy` (819x511, 3 кадра); `--ppm` даёт
-побайтово тот же файл, что и `host_window.sh`. Сборка с `-Wall -Wextra`
-предупреждений в `test_window.c` не даёт.
-
-## 5. Запуск в QEMU — только если есть образ
-
-Команда из `README.md`, адаптированная для Linux:
-
-```bash
-qemu-system-x86_64 \
-  -name darwinOS \
-  -m 8G -machine q35 -cpu Penryn -smp 4,cores=4,sockets=1 \
-  -accel tcg,thread=single,tb-size=1024 \
-  -drive if=pflash,format=raw,file=/usr/share/OVMF/OVMF_CODE_4M.fd,readonly=on \
-  -drive if=pflash,format=raw,file=OVMF_VARS.fd \
-  -drive if=ide,id=disk0,file=disk.img,format=raw \
-  -device virtio-rng-pci,rng=rng0 \
-  -device virtio-vga,xres=1280,yres=800 \
-  -serial file:serial.log \
-  -display sdl
-```
-
-Проверка логов и скриншота:
-
-```bash
-tail -f serial.log
-echo 'screendump screenshot.ppm' | nc -U /tmp/qemu-monitor.sock
-```
-
-(В README показан PowerShell-вариант через TCP:4444; на Linux удобнее `-monitor unix:/tmp/qemu-monitor.sock,server,nowait`.)
-
-## 6. Definition of done для Phase 0
-
-- [x] `docs/DEVELOPMENT.md` больше не содержит `/mnt/c/Users/...`.
-- [x] `BUILDING.md` содержит реально проверенную команду сборки хотя бы одного компонента.
-- [x] `PROVENANCE.md` описывает происхождение каталогов.
-- [x] CI выполняет эти команды на чистом checkout.
-- [ ] Артефакт (или инструкция, где взять `disk.img`) опубликован в Releases.
+Для SDL-проверки требуется SDL2. Эти тесты запускают программный рендерер Metal на хосте и используются в CI. Для проверки Mach IPC и WindowServer внутри XNU используется загрузка QEMU выше.

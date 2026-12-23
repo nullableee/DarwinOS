@@ -17,6 +17,7 @@ These arguments can be specified in `com.ravynos.boot.plist` and on the booter
 | io               | Debug flags for IOKit                                      |
 | iotrace          | Debug flags for IOKit                                      |
 | pmtimeout        | Debug flags for IOKit (power management timeout)           |
+| ps2_poll=1       | Enable PS/2 mouse reporting for the Recovery polling loop   |
 | dk               | Debug flags for DriverKit(?) (IODK)                        |
 | vm_compressor    | Configure the compressed VM pager                          |
 

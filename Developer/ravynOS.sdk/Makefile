@@ -35,6 +35,24 @@ all: ${PLATFORM_DIR} ${TOOLS}/unifdef .EXEC
 	env SRCROOT=${libc_path} DSTROOT=${RAVYN_SDKROOT} \
 		SDK_INSTALL_HEADERS_ROOT=. "PATH=${TOOLS}:${PATH}" ARCHS="${CpuArch} " \
 		VARIANT_PLATFORM_NAME=macosx bash ${libc_path}/xcodescripts/headers.sh
+	# Public headers refer to private headers such as sys/_posix_availability.h,
+	# machine/_types.h and i386/limits.h.  Install only the private headers that
+	# are missing from usr/include so the compiler sysroot is self-contained.
+	ph=${.CURDIR}/System/Library/Frameworks/System.framework/Versions/B/PrivateHeaders; \
+	find "$$ph" -type d | while read dir; do \
+		rel=$${dir#$$ph}; rel=$${rel#/}; \
+		dstdir=${RAVYN_SDKROOT}/usr/include; \
+		[ -z "$$rel" ] || dstdir="$$dstdir/$$rel"; \
+		mkdir -p "$$dstdir"; \
+		for hdr in "$$dir"/*.h; do \
+			[ -e "$$hdr" ] || continue; \
+			dst="$$dstdir/`basename "$$hdr"`"; \
+			[ -e "$$dst" ] || cp -f "$$hdr" "$$dst"; \
+		done; \
+	done
+	mkdir -p ${RAVYN_SDKROOT}/usr/include/os
+	[ -e ${RAVYN_SDKROOT}/usr/include/os/object.h ] || \
+		cp -f ${ROOT_SOURCE_DIR}/BSD/include/os/object.h ${RAVYN_SDKROOT}/usr/include/os/object.h
 	cd ${ROOT_SOURCE_DIR}/Libraries/Libsystem/libsystem_pthread && \
 		env DSTROOT=${RAVYN_SDKROOT} SDK_INSTALL_HEADERS_ROOT=. \
 		sh xcodescripts/install-sys-headers.sh

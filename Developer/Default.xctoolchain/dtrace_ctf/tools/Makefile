@@ -82,8 +82,10 @@ CTFMERGE_OBJS = ${CTFMERGE_SRCS:S/.cpp$/.o/:%.c=%.o}
 
 LDFLAGS += -L${TOOLCHAIN}/usr/lib -lelf -ldwarf -lctf -lz
 .if "${.MAKE.OS}" == "Linux"
-CFLAGS += -D__unused="" -I/usr/include/c++/11 -I/usr/include/${CpuArch}-linux-gnu/c++/11
-LDFLAGS += -L/usr/lib/llvm-15/lib -lLLVM -ldispatch
+CFLAGS += -D__unused="" -I/usr/include/c++/11 -I/usr/include/${CpuArch}-linux-gnu/c++/11 \
+	-I${.CURDIR}/compat
+# The host has no libdispatch; tools/barrier.c only needs semaphores.
+LDFLAGS += -L/usr/lib/llvm-15/lib -lLLVM -pthread
 .endif
 CXXFLAGS += -std=c++17 
 

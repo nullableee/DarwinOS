@@ -46,6 +46,16 @@ world: version Developer Kernel Libraries/libfirehose_kernel Libraries BSD
 
 # Don't warn about ravynOS.sdk vs MacOSX.sdk naming
 CFLAGS = -Wno-incompatible-sysroot
+.if "${.MAKE.OS}" != "Darwin"
+# Apple-owned public headers in this tree need an Apple compiler macro and
+# an endianness macro when built with the host GCC on Linux.  GCC 14+ also
+# promotes several legacy C warnings to errors; keep them as warnings here.
+CFLAGS += -D__APPLE_CPP__ -D__LITTLE_ENDIAN__ \
+	-D__private_extern__=extern \
+	-Wno-error=incompatible-pointer-types \
+	-Wno-error=implicit-function-declaration \
+	-Wno-error=int-conversion
+.endif
 
 # If we are building from a different OS, we want to use the host's tools
 # to build our toolchain.

@@ -31,7 +31,7 @@ graph TD
         Apps["Cocoa Applications (Install darwinOS, Chords, Finder)"]
         AppKit["AppKit.framework & Foundation.framework"]
         CG["CoreGraphics.framework & Onyx2D.framework"]
-        Metal["Metal.framework (Accelerated UI Rasterizer)"]
+        Metal["Metal.framework (UI Rasterizer)"]
         WS["SkyLight WindowServer (Compositor & Event Router)"]
     end
 
@@ -68,7 +68,7 @@ graph TD
    - Полноценная поддержка многозадачности, вытесняющей многопоточности, Mach IPC и POSIX-вызовов.
    - Механизм единого prelinked `kernelcache` с встроенными kexts и init-payload.
 2. **SkyLight WindowServer:**
-   - Аппаратно-ускоренный Metal-композитор оконных слоёв в реальном времени.
+   - Композитинг оконных слоёв с программным рендерингом в проверенной конфигурации QEMU.
    - macOS 26 Tahoe styling: скругление окон $R=16$, панель заголовка 32px, traffic lights (кнопки закрытия, сворачивания, масштабирования) и непрерывные мягкие тени (continuous SDF drop shadows).
    - Поддержка перекрывающихся окон (painter's order) с сохранением теней и субпиксельным сглаживанием углов.
 3. **Системные курсоры macOS 26 Tahoe:**
@@ -80,22 +80,12 @@ graph TD
 
 ---
 
-## ⚡ Быстрый старт (Запуск в QEMU)
+## Запуск в QEMU
 
-Для запуска подготовленного образа в QEMU:
+Форк загружается в QEMU до экрана Recovery. WindowServer использует программный рендеринг и framebuffer UEFI; экспериментальные режимы VirtIO 2D и VirGL поддерживают вывод Recovery, включая отдельную GPU-композицию курсора и окна Terminal. Подготовка образа, проверенная конфигурация и текущее состояние сборки описаны в [BUILDING.md](BUILDING.md).
 
-```bat
-"C:\Program Files\qemu\qemu-system-x86_64.exe" ^
-  -name "darwinOS" ^
-  -m 8G -machine q35 -cpu Penryn -smp 4,cores=4,sockets=1 ^
-  -accel tcg,thread=single,tb-size=1024 ^
-  -drive if=pflash,format=raw,file=OVMF_CODE_4M.fd,read-only=on ^
-  -drive if=pflash,format=raw,file=OVMF_VARS.fd ^
-  -drive if=ide,id=disk0,file=disk.img,format=raw ^
-  -device virtio-rng-pci,rng=rng0 ^
-  -device virtio-vga,xres=1280,yres=800 ^
-  -serial file:serial.log ^
-  -display sdl
+```bash
+QEMU_DISPLAY=gtk ./tools/boot/qemu.sh run
 ```
 
 ---

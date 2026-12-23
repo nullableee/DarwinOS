@@ -39,6 +39,8 @@
 #include <sys/types.h>
 #include <sys/stat.h>
 #include <sys/mman.h>
+#include <sys/mount.h>
+#include <sys/darwinos_fb.h>
 #include <sys/wait.h>
 #include <sys/time.h>
 #include <mach/mach.h>
@@ -111,6 +113,12 @@ static int      g_stride = 1920 * 4;
 static size_t   g_fbsize;
 static uint32_t *g_fb;
 static uint8_t  *g_vram;             /* zero-copy VRAM mapping, if available */
+static int       g_virtio_disabled;
+static int       g_virgl_disabled;
+static int       g_virgl_window_unsupported;
+/* Snapshot of the layer that was drawn into the current software frame. */
+static struct darwinos_fb_window_layers g_present_window;
+static void      fb_present_layers(int x, int y, int w, int h);
 
 static double
 now_ms(void)
@@ -165,10 +173,11 @@ static int      g_current_cursor_id = WSCURSOR_ARROW;
 static int      g_cur_w = 32, g_cur_h = 32;
 static double   g_cursor_last_anim_time = 0.0;
 
-#define kCursorMaxW 48
-#define kCursorMaxH 48
+#define kCursorMaxW DARWINOS_FB_CURSOR_EDGE
+#define kCursorMaxH DARWINOS_FB_CURSOR_EDGE
 static uint32_t g_under[kCursorMaxH][kCursorMaxW];
 static int      g_under_x, g_under_y, g_under_w, g_under_h, g_under_valid;
+static const uint32_t *g_cursor_pixels;
 
 static void
 fb_alloc(void)
@@ -221,8 +230,28 @@ vram_copy_64(void *dst, const void *src, size_t bytes)
 }
 
 static void
+fb_present_virtio(int x, int y, int w, int h)
+{
+    if (g_virtio_disabled)
+        return;
+
+    struct darwinos_fb_region region = {
+        .framebuffer = (uintptr_t)g_fb, .surface_width = g_w, .surface_height = g_h,
+        .x = x, .y = y, .width = w, .height = h,
+    };
+    long error = ws_invoke(SYS_FB, (long)&region, DARWINOS_FB_VIRTIO_PRESENT,
+                           DARWINOS_FB_VIRTIO_PRESENT, 0);
+    if (error != 0 && error != EBUSY) {
+        g_virtio_disabled = 1;
+        if (error != ENODEV && error != EINVAL && error != EPERM)
+            wslog("WindowServer: VirtIO presentation stopped (%ld)", error);
+    }
+}
+
+static void
 fb_present(void)
 {
+    fb_present_layers(0, 0, g_w, g_h);
     if (g_vram != NULL) {
         vram_copy_64(g_vram, g_fb, g_fbsize);
         __asm__ volatile("sfence" ::: "memory");
@@ -252,6 +281,7 @@ fb_present_rect(int x, int y, int w, int h)
     if (w <= 0 || h <= 0)
         return;
 
+    fb_present_layers(x, y, w, h);
     int x_adj = x & ~1;
     int w_adj = ((x + w + 1) & ~1) - x_adj;
     if (x_adj + w_adj > g_w) w_adj = g_w - x_adj;
@@ -592,6 +622,7 @@ composite_cursor(void)
     g_cur_y = cy;
     g_cur_w = cw;
     g_cur_h = ch;
+    g_cursor_pixels = src_px;
 
     /* Alpha blend cursor onto framebuffer */
     for (int y = 0; y < ch; y++) {
@@ -634,6 +665,47 @@ cursor_restore(void)
                (size_t)g_under_w * 4);
     }
     g_under_valid = 0;
+}
+
+static void
+fb_present_layers(int x, int y, int w, int h)
+{
+    if (!g_virgl_disabled) {
+        pthread_mutex_lock(&g_lock);
+        struct darwinos_fb_layers layers = {
+            .frame = { (uintptr_t)g_fb, g_w, g_h, x, y, w, h },
+        };
+        if (!g_cursor_hidden && g_under_valid && g_cursor_pixels) {
+            layers.cursor = (uintptr_t)g_cursor_pixels;
+            layers.underlay = (uintptr_t)g_under;
+            layers.cursor_x = g_cur_x;
+            layers.cursor_y = g_cur_y;
+            layers.cursor_width = g_cur_w;
+            layers.cursor_height = g_cur_h;
+        }
+        /* Selector 7 sees the complete CPU-composited window if v2 rejects it. */
+        long error = ENOTSUP;
+        if (g_present_window.window && !g_virgl_window_unsupported) {
+            g_present_window.cursor_frame = layers;
+            error = ws_invoke(SYS_FB, (long)&g_present_window,
+                              DARWINOS_FB_VIRGL_WINDOW_PRESENT,
+                              DARWINOS_FB_VIRGL_WINDOW_PRESENT, 0);
+            if (error == ENOTSUP || error == ENOSYS)
+                g_virgl_window_unsupported = 1;
+        }
+        if (error != 0)
+            error = ws_invoke(SYS_FB, (long)&layers, DARWINOS_FB_VIRGL_PRESENT,
+                              DARWINOS_FB_VIRGL_PRESENT, 0);
+        pthread_mutex_unlock(&g_lock);
+        if (error == 0)
+            return;
+        if (error != EBUSY) {
+            g_virgl_disabled = 1;
+            if (error != ENODEV && error != EINVAL && error != EPERM)
+                wslog("WindowServer: VirGL presentation stopped (%ld)", error);
+        }
+    }
+    fb_present_virtio(x, y, w, h);
 }
 
 /* ------------------------------------------------------------------ */
@@ -867,6 +939,8 @@ static int g_term_redraw_needed = 1;
 static int g_term_focused = 1;
 
 static uint32_t g_term_window_pixels[TERM_MAX_W * TERM_MAX_H];
+static uint64_t g_term_surface_generation;
+static uint32_t *g_term_underlay;
 static char g_term_lines[TERM_MAX_ROWS][TERM_MAX_COLS + 1];
 static int g_term_cursor_row = 0;
 static int g_term_cursor_col = 0;
@@ -1097,13 +1171,19 @@ term_exec_command(const char *cmd_line)
         return;
     } else if (strcmp(cmd, "diskutil") == 0) {
         if (argc > 1 && strcmp(argv[1], "list") == 0) {
-            term_print_string("\n/dev/disk0 (internal, physical):\n"
-                              "   #:                       TYPE NAME                    SIZE       IDENTIFIER\n"
-                              "   0:      GUID_partition_scheme                        *8.0 GB     disk0\n"
-                              "   1:                        EFI EFI                     512.0 MB   disk0s1\n"
-                              "   2:                  Apple_HFS darwinOS Base System    7.5 GB     disk0s2\n-sh-3.2# ");
+            du_ensure_ready();
+            du_refresh_storage(&g_du);
+            term_print_string("\nDEVICE          TYPE        SIZE       MOUNT POINT\n");
+            for (int i = 0; i < g_du.count; i++) {
+                const DUVolume *v = &g_du.vol[i];
+                char line[160];
+                snprintf(line, sizeof line, "%-15s %-11s %7.1f MB  %s\n",
+                         v->device, v->fs, v->cap_gb * 1024.0, v->mount);
+                term_print_string(line);
+            }
+            term_print_string("-sh-3.2# ");
         } else {
-            term_print_string("\nUsage: diskutil [list|info|mount|unmount|eraseDisk]\n-sh-3.2# ");
+            term_print_string("\nUsage: diskutil list\n-sh-3.2# ");
         }
         return;
     } else if (strcmp(cmd, "nvram") == 0) {
@@ -1340,7 +1420,7 @@ term_render_title_char(uint32_t *dst_surface, int dst_w, int dst_h, int x0, int 
 }
 
 static inline void
-draw_terminal_window(void)
+draw_terminal_window(int full_scene)
 {
     if (!g_show_terminal || !g_fb) return;
     term_init();
@@ -1470,19 +1550,43 @@ draw_terminal_window(void)
             }
         }
         g_term_redraw_needed = 0;
+        if (++g_term_surface_generation == 0)
+            g_term_surface_generation = 1;
     }
 
-    /* Blit into Framebuffer */
-    int tx = (int)g_term_x;
-    int ty = (int)g_term_y;
-    for (int dy = 0; dy < cur_h && (ty + dy) < g_h; dy++) {
-        if (ty + dy < 0) continue;
-        uint32_t *dst = g_fb + (size_t)(ty + dy) * (size_t)g_w + tx;
-        const uint32_t *src = g_term_window_pixels + (size_t)dy * (size_t)cur_w;
-        for (int dx = 0; dx < cur_w; dx++) {
-            if (tx + dx < 0 || tx + dx >= g_w) continue;
+    const int tx = (int)g_term_x, ty = (int)g_term_y;
+    const int left = tx < 0 ? 0 : tx, top = ty < 0 ? 0 : ty;
+    const int right = tx + cur_w > g_w ? g_w : tx + cur_w;
+    const int bottom = ty + cur_h > g_h ? g_h : ty + cur_h;
+    if (left >= right || top >= bottom) return;
+
+    /* Terminal is above Recovery and Disk Utility, but below About, the dock
+     * and menus. Only export it if nothing later except the cursor overlaps
+     * it, and we have a clean, fully redrawn scene to take its underlay from. */
+    int export_layer = full_scene && !g_virgl_disabled && !g_virgl_window_unsupported &&
+                       !g_desktop_mode && !g_show_about && g_active_menu < 0 &&
+                       ty >= MENUBAR_H && cur_w <= DARWINOS_FB_WINDOW_MAX_W &&
+                       cur_h <= DARWINOS_FB_WINDOW_MAX_H;
+    if (export_layer && !g_term_underlay)
+        g_term_underlay = malloc((size_t)DARWINOS_FB_WINDOW_MAX_W *
+                                 DARWINOS_FB_WINDOW_MAX_H * sizeof(*g_term_underlay));
+    export_layer = export_layer && g_term_underlay;
+    for (int sy = top; sy < bottom; sy++) {
+        const size_t local = (size_t)(sy - ty) * cur_w + (left - tx);
+        uint32_t *dst = g_fb + (size_t)sy * g_w + left;
+        const uint32_t *src = g_term_window_pixels + local;
+        if (export_layer)
+            memcpy(g_term_underlay + local, dst, (size_t)(right - left) * sizeof(*dst));
+        for (int dx = 0; dx < right - left; dx++)
             dst[dx] = blend_pixel(dst[dx], src[dx]);
-        }
+    }
+    if (export_layer) {
+        g_present_window = (struct darwinos_fb_window_layers){
+            .window = (uintptr_t)g_term_window_pixels, .window_underlay = (uintptr_t)g_term_underlay,
+            .window_x = tx, .window_y = ty, .window_width = cur_w, .window_height = cur_h,
+            .window_stride = cur_w * sizeof(uint32_t), .window_underlay_stride = cur_w * sizeof(uint32_t),
+            .window_generation = g_term_surface_generation,
+        };
     }
 }
 /* Disk Utility is drawn live from the SwiftUI component kit. The surface is
@@ -1506,9 +1610,12 @@ draw_disk_utility_window(void)
         du_surf = (uint32_t *)calloc((size_t)TERM_MAX_W * (size_t)TERM_MAX_H, 4);
         if (!du_surf) return;
     }
-    if (!du_valid || prev_w != g_disk_utility_w || prev_h != g_disk_utility_h || memcmp(&du_prev, &g_du, sizeof g_du) != 0) {
+    DUState visible = g_du;
+    visible.status_ttl = g_du.status_ttl != 0;
+    visible.caret_ticks = 0;
+    if (!du_valid || prev_w != g_disk_utility_w || prev_h != g_disk_utility_h || memcmp(&du_prev, &visible, sizeof visible) != 0) {
         du_render_state_buf(du_surf, g_disk_utility_w, g_disk_utility_h, g_disk_utility_w, &g_du);
-        du_prev = g_du;
+        du_prev = visible;
         prev_w = g_disk_utility_w;
         prev_h = g_disk_utility_h;
         du_valid = 1;
@@ -2533,6 +2640,9 @@ composite_ex(int is_drag, int sc_x, int sc_y, int sc_w, int sc_h)
     double t_before_commit = 0.0;
     double t_after_commit = 0.0;
 
+    /* A new scene invalidates the previous layer; cursor-only presents don't. */
+    g_present_window.window = 0;
+
     if (!g_mtl_device || !g_mtl_queue || !g_mtl_screen || !g_mtl_pipe_window) {
         /* Fallback CPU desktop clear with authentic radial vignette */
         fill_rect_bg(0, 0, g_w, g_h);
@@ -2547,7 +2657,7 @@ composite_ex(int is_drag, int sc_x, int sc_y, int sc_w, int sc_h)
         draw_recovery_window();
         draw_installer_window();
         draw_disk_utility_window();
-        draw_terminal_window();
+        draw_terminal_window(!is_drag);
         draw_about_window();
         draw_dock();
         draw_menubar();
@@ -2662,7 +2772,7 @@ composite_ex(int is_drag, int sc_x, int sc_y, int sc_w, int sc_h)
         draw_recovery_window();
         draw_installer_window();
         draw_disk_utility_window();
-    draw_terminal_window();
+    draw_terminal_window(!is_drag);
     draw_about_window();
     draw_dock();
     draw_menubar();
@@ -2887,6 +2997,8 @@ static void
 poll_input(void)
 {
     static int lastx = -1, lasty = -1, lastbuttons = 0;
+    static int extended_key;
+    static unsigned ctrl_keys, alt_keys;
     struct ws2_mouse_state ms;
     long kr;
     double px, py, dx, dy;
@@ -2904,10 +3016,9 @@ poll_input(void)
         return;
     }
 
-    px = (double)ms.mouse_x;
-    py = (double)g_h - (double)ms.mouse_y;   /* Cocoa y is bottom-up */
-    if (py < 0) py = 0;
-    if (py > g_h) py = g_h;
+    /* The Recovery kernel reports PS/2 positions in a fixed 1280×800 space. */
+    px = (double)ms.mouse_x * (g_w - 1) / 1279.0;
+    py = g_h - (double)ms.mouse_y * (g_h - 1) / 799.0;  /* Cocoa y is bottom-up. */
 
     buttons = ms.buttons;
 
@@ -2916,6 +3027,23 @@ poll_input(void)
         int kcnt = ms.key_count > 0 ? ms.key_count : 1;
         for (int ki = 0; ki < kcnt; ki++) {
             uint8_t sc = ms.key_count > 0 ? ms.key_buf[ki] : (uint8_t)(ms.key_scancode & 0xff);
+            if (sc == 0xE0) {
+                extended_key = 1;
+                continue;
+            }
+            int extended = extended_key;
+            extended_key = 0;
+            int key = sc & 0x7f;
+            if (key == 0x1D || key == 0x38) {
+                unsigned *modifiers = key == 0x1D ? &ctrl_keys : &alt_keys;
+                unsigned bit = 1U << extended;
+                if (sc & 0x80) *modifiers &= ~bit;
+                else *modifiers |= bit;
+                continue;
+            }
+            /* QEMU's frontend can forward its Ctrl+Alt shortcuts to the guest. */
+            if (extended || (ctrl_keys && alt_keys))
+                continue;
             if (sc == 0x2A || sc == 0x36) {
                 g_shift_down = 1;
             } else if (sc == 0xAA || sc == 0xB6) {
@@ -2949,6 +3077,7 @@ poll_input(void)
         lastbuttons = buttons;
         g_mouse_x = px;
         g_mouse_y = py;
+        g_cursor_moved = 1;
         return;
     }
 
@@ -4427,12 +4556,8 @@ render_thread(void *arg)
             g_dirty = 1;
         }
 
-        /*
-         * Check g_dirty first: when dragging or updating windows, full compositing
-         * must run every frame to prevent window freeze and stuttering.
-         */
-        if (g_dirty != 0 || frames < 60) {
-            frames++;
+        /* Pointer motion alone uses the cursor rectangle update below. */
+        if (g_dirty != 0) {
             WSWindow *targetWin = g_dragWin ? g_dragWin : g_drag_last_win;
             int was_drag = (targetWin != NULL && g_drag_prev_x != -9999);
             int pres_x = 0, pres_y = 0, pres_w = g_w, pres_h = g_h;
@@ -4478,6 +4603,14 @@ render_thread(void *arg)
                     g_drag_prev_x = curr_x;
                     g_drag_prev_y = curr_y;
                 }
+            }
+
+            /* Leaving separate Terminal composition: rebuild the flattened scene
+             * once before returning to partial drag presents. */
+            if (was_drag && g_present_window.window) {
+                pres_x = pres_y = 0;
+                pres_w = g_w;
+                pres_h = g_h;
             }
 
             /* Clear dirty box to clean background color #261f1f */
@@ -4625,6 +4758,15 @@ main(int argc, char **argv)
 
     wslog("WindowServer: starting (SkyLight, native C)");
 
+    if (getpid() == 1) {
+        struct statfs info;
+        if (statfs("/dev", &info) < 0 || strcmp(info.f_fstypename, "devfs") != 0) {
+            if ((mkdir("/dev", 0755) < 0 && errno != EEXIST) ||
+                mount("devfs", "/dev", MNT_DONTBROWSE, NULL) < 0)
+                wslog("Recovery: mounting /dev failed: %s", strerror(errno));
+        }
+    }
+
     service = service_register();
     if (service == MACH_PORT_NULL)
         return 1;
@@ -4644,6 +4786,7 @@ main(int argc, char **argv)
     /* publish the first frame before any client connects */
     composite();
     fb_present();
+    g_dirty = 0;
 
     g_ready = 1;
 

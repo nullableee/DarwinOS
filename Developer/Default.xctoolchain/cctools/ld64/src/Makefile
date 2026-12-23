@@ -13,6 +13,7 @@ FLAGS += -D__DARWIN_UNIX03 -D_DARWIN_C_SOURCE -Wno-\#warnings \
 	 -I${ROOT_SOURCE_DIR}/Developer/Default.xctoolchain/include/Private \
 	 -I${TOOLCHAIN}/usr/include -I${ROOT_SOURCE_DIR}/Kernel/Extensions/corecrypto/include \
 	 -I${ROOT_SOURCE_DIR}/Libraries/libmalloc/include \
+	 -I${DEVEL}/Default.xctoolchain/llvm/compiler-rt/lib/BlocksRuntime \
 	 -I${.CURDIR}/../../include -I${.CURDIR}/../../include/foreign \
 	 -I${ROOT_BINARY_DIR}${ROOT_SOURCE_DIR}/Developer/Default.xctoolchain \
 	 -I${ROOT_SOURCE_DIR}/Kernel/xnu/libkern
@@ -24,7 +25,7 @@ LDFLAGS += -L${TOOLCHAIN}/usr/lib -ltapi -lxar -lstuff \
 RPATH_ORIGIN = -R$$ORIGIN
 FLAGS += -Du_int8_t=__uint8_t -Du_int32_t=__uint32_t \
         -Du_int64_t=__uint64_t -DOS_ALWAYS_INLINE=inline -DOS_WARN_RESULT="" \
-        -DCRYPTO_SHA2 -Wno-implicit-function-declaration
+        -DCRYPTO_SHA2 -Wno-implicit-function-declaration -include cstdarg
 LDFLAGS += -lacl -latomic -lBlocksRuntime -luuid -lmd -lz -lssl -lcrypto -lxml2 -lbsd
 .else
 RPATH_ORIGIN = -rpath,@executable_path
@@ -118,8 +119,14 @@ CC_SRC_DIR = ${ROOT_SOURCE_DIR}/Kernel/xnu/EXTERNAL_HEADERS/corecrypto
 ${.OBJDIR}/corecrypto: ${CC_SRC_DIR}
 	cp -Rf ${CC_SRC_DIR} ${.OBJDIR}/
 
+.if "${.MAKE.OS}" == "Linux"
+${TOOLCHAIN}/usr/lib/libBlocksRuntime.a:
+	${ROOT_SOURCE_DIR}/tools/build_blocks_runtime.sh ${TOOLCHAIN} ${HOST_CC} ${HOST_CXX}
+.endif
+
 ${TOOLS}/ld64: ${DEPENDS} ${.OBJDIR}/corecrypto ${.OBJDIR}/ld/configure.h \
-		${LD_OBJS} ${PARSERS_OBJS} ${PASSES_OBJS}
+		${LD_OBJS} ${PARSERS_OBJS} ${PASSES_OBJS} \
+		${TOOLCHAIN}/usr/lib/libBlocksRuntime.a
 	${CXX} -o ${.TARGET} ${LD_OBJS} ${PARSERS_OBJS} \
 		${PASSES_OBJS} ${LDFLAGS}
 

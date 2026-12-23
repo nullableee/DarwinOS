@@ -231,9 +231,17 @@ bool ApplePS2Controller::start(IOService * provider)
   //
 
   UInt8 commandByte;
+  int pollMouse = 0;
+  PE_parse_boot_argn("ps2_poll", &pollMouse, sizeof(pollMouse));
   writeCommandPort(kCP_GetCommandByte);
   commandByte  =  readDataPort(kDT_Keyboard);
   commandByte &= ~(kCB_EnableMouseIRQ | kCB_DisableMouseClock);
+  if (pollMouse)
+  {
+    // The WindowServer polling ABI expects translated set-1 keyboard bytes.
+    commandByte &= ~(kCB_EnableKeyboardIRQ | kCB_DisableKeyboardClock);
+    commandByte |= kCB_TranslateMode;
+  }
   writeCommandPort(kCP_SetCommandByte);
   writeDataPort(commandByte);
 
@@ -330,6 +338,16 @@ bool ApplePS2Controller::start(IOService * provider)
        !_mouseDevice->attach(this) )  goto fail;
 
   gApplePS2Controller = this;
+
+  // Recovery polls the controller directly. Enable mouse data reporting
+  // even when a GPU driver has not initialized the mouse.
+  if (pollMouse)
+  {
+    writeCommandPort(kCP_TransmitToMouse);
+    writeDataPort(kDP_Enable);
+    if (readDataPort(kDT_Mouse) == kSC_Acknowledge)
+      IOLog("ApplePS2Controller: mouse reporting enabled for polling\n");
+  }
 
   _keyboardDevice->registerService();
   _mouseDevice->registerService();

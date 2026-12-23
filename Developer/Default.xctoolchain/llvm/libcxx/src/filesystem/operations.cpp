@@ -37,12 +37,12 @@
 #include <time.h>
 #include <fcntl.h> /* values for fchmodat */
 
-#if __has_include(<sys/sendfile.h>)
-# include <sys/sendfile.h>
-# define _LIBCPP_FILESYSTEM_USE_SENDFILE
-#elif defined(__APPLE__) || __has_include(<copyfile.h>)
+#if defined(__APPLE__) || __has_include(<copyfile.h>)
 # include <copyfile.h>
 # define _LIBCPP_FILESYSTEM_USE_COPYFILE
+#elif __has_include(<sys/sendfile.h>)
+# include <sys/sendfile.h>
+# define _LIBCPP_FILESYSTEM_USE_SENDFILE
 #else
 # include <fstream>
 # define _LIBCPP_FILESYSTEM_USE_FSTREAM
