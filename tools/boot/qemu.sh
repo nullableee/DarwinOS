@@ -217,6 +217,18 @@ if [[ ${DARWINOS_VIRGL_TEST:-0} == 1 || ${DARWINOS_VIRGL_SKYLIGHT:-0} == 1 ]]; t
 elif [[ ${DARWINOS_VIRTIO_GPU:-0} == 1 || ${DARWINOS_VIRTIO_SCANOUT:-0} == 1 || ${DARWINOS_VIRTIO_SKYLIGHT:-0} == 1 ]]; then
     gpu_probe=(-device virtio-gpu-pci,id=darwinos-virtio-gpu)
 fi
+# Opt-in local VNC showing the VirGL scanout. EGL headless keeps the GL
+# context independent of GTK/XWayland, which can fail to create a surface.
+vnc=()
+if [[ -n ${QEMU_VNC_DISPLAY:-} ]]; then
+    if [[ ! $QEMU_VNC_DISPLAY =~ ^(0|[1-9][0-9]?)$ ||
+          ${display%%,*} != egl-headless ||
+          ( ${DARWINOS_VIRGL_SKYLIGHT:-0} != 1 && ${DARWINOS_VIRGL_TEST:-0} != 1 ) ]]; then
+        printf 'QEMU_VNC_DISPLAY must be 0..99 with EGL headless and a VirGL mode.\n' >&2
+        exit 2
+    fi
+    vnc=(-vnc "127.0.0.1:$QEMU_VNC_DISPLAY,display=darwinos-virtio-gpu")
+fi
 umask 077
 exec qemu-system-x86_64 -machine q35 -cpu Penryn -accel "${QEMU_ACCEL:-tcg}" -m 4096 \
     -vga none -device "$vga" "${gpu_probe[@]}" \
@@ -227,4 +239,4 @@ exec qemu-system-x86_64 -machine q35 -cpu Penryn -accel "${QEMU_ACCEL:-tcg}" -m 
     -device "ide-hd,drive=root,bus=ide.0,bootindex=$root_boot_index" \
     "${data_disk[@]}" \
     -nic none -serial "file:$out/serial.log" -monitor "$monitor" \
-    -display "$display" -no-reboot
+    -display "$display" "${vnc[@]}" -no-reboot

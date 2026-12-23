@@ -119,6 +119,8 @@ QEMU_ACCEL=kvm QEMU_DISPLAY=egl-headless,rendernode=/dev/dri/renderD128 \
 DARWINOS_RESOLUTION=1920x1200 ./tools/boot/qemu.sh run-target "$PWD/build/qemu-gpu/live-test.img"
 ```
 
+Если GTK/OpenGL падает с `eglCreateWindowSurface failed` (например, в XWayland), выводите настоящий VirtIO-GPU scanout через локальное VNC-окно. К предыдущей команде запуска с `QEMU_DISPLAY=egl-headless,rendernode=/dev/dri/renderD128` добавьте `QEMU_VNC_DISPLAY=9`; в другом терминале откройте `gvncviewer 127.0.0.1:9`. Скрипт слушает только loopback, порт 5909, и выбирает именно `darwinos-virtio-gpu`, а не VGA/GOP. Допустимы номера 0–99; для занятого порта выберите другой номер и укажите его же в VNC-клиенте. Внешний доступ к этому VNC не предоставляется. Эта комбинация проверена на Arch Linux/Wayland с гостем 1920×1200.
+
 В другом терминале, пока тестовая VM работает и терминал Recovery ещё закрыт, запустите (требуется Python Pillow):
 
 ```bash
